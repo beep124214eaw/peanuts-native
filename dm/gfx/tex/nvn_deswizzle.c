@@ -99,6 +99,48 @@ int nvn_deswizzle_bands(const nvn_texdesc *d, unsigned level, uint32_t *band_row
     *band_rows = 8u << th; *band_bytes = (uint64_t)((lb + 63) / 64) * (512ull << th);
     return 0;
 }
+// PEANUTS(upstream-candidate) begin: 3D block-linear bands and sub-box decode for partial sparse 3D uploads (vka_tex.c)
+int nvn_deswizzle_3d_bands(const nvn_texdesc *d, unsigned level, uint32_t *band_rows, uint32_t *band_slices, uint64_t *band_bytes, uint64_t *slab_bytes) {
+    uint32_t row_bytes, rows, slices, bpb; uint64_t base; unsigned th, td;
+    if (d->target != 2 || nvn_deswizzle_geom(d, level, 0, &row_bytes, &rows, &slices, &base, &th, &td, &bpb)) return -1;
+    uint32_t lb = nvn_tex_level_gobs(d, level) * 64; if (lb < row_bytes) lb = row_bytes;
+    uint32_t bh = 1u << th, bd = 1u << td;
+    uint64_t block = 512ull * bh * bd, gobs_x = (uint64_t)(lb + 63) >> 6, blocks_y = ((uint64_t)rows + 8u * bh - 1) >> (3 + th);
+    *band_rows = 8u * bh; *band_slices = bd; *band_bytes = gobs_x * block; *slab_bytes = gobs_x * blocks_y * block;
+    return 0;
+}
+int nvn_deswizzle_box(const nvn_texdesc *d, unsigned level, unsigned layer, const void *src_band, uint64_t src_off, void *dst_linear, size_t dst_pitch, uint32_t y0, uint32_t y1, uint32_t z0, uint32_t z1) {
+    uint32_t row_bytes, rows, slices, bpb; uint64_t base; unsigned th, td;
+    if (nvn_deswizzle_geom(d, level, layer, &row_bytes, &rows, &slices, &base, &th, &td, &bpb)) return -1;
+    if (dst_pitch < row_bytes) return -1;
+    if (y1 > rows) y1 = rows;
+    if (z1 > slices) z1 = slices;
+    if (y0 >= y1 || z0 >= z1) return 0;
+    uint32_t lb = nvn_tex_level_gobs(d, level) * 64; if (lb < row_bytes) lb = row_bytes;
+    static const uint16_t kox1[4] = {0, 32, 256, 288};
+    static const uint16_t koy1[8] = {0, 16, 64, 80, 128, 144, 192, 208};
+    static const uint16_t kox2[4] = {0, 64, 256, 320};
+    static const uint16_t koy2[8] = {0, 16, 32, 48, 128, 144, 160, 176};
+    const uint16_t *kox = nvn_gob_switch2 ? kox2 : kox1, *koy = nvn_gob_switch2 ? koy2 : koy1;
+    uint32_t bh = 1u << th, bd = 1u << td, out_rows = y1 - y0;
+    uint64_t block = 512ull * bh * bd, gobs_x = (uint64_t)(lb + 63) >> 6, blocks_y = ((uint64_t)rows + 8u * bh - 1) >> (3 + th);
+    const uint8_t *bl = (const uint8_t *)src_band; uint8_t *lin = (uint8_t *)dst_linear;
+    uint32_t nfull = row_bytes >> 4, tail = row_bytes & 15;
+    for (uint32_t z = z0; z < z1; z++) {
+        uint64_t zb = (uint64_t)(z >> td) * gobs_x * blocks_y * block + (uint64_t)(z & (bd - 1)) * bh * 512;
+        for (uint32_t y = y0; y < y1; y++) {
+            uint64_t p = (uint64_t)(y >> (3 + th)) * gobs_x * block + (uint64_t)((y & (8u * bh - 1)) >> 3) * 512 + koy[y & 7];
+            uint64_t yb = zb + p;
+            if (yb < src_off) return -1;
+            uint64_t rel = yb - src_off;
+            uint8_t *row = lin + ((size_t)(z - z0) * out_rows + (y - y0)) * dst_pitch;
+            for (uint32_t j = 0; j < nfull; j++) memcpy(row + (j << 4), bl + rel + ((uint64_t)(j >> 2) * block) + kox[j & 3], 16);
+            if (tail) memcpy(row + (nfull << 4), bl + rel + ((uint64_t)(nfull >> 2) * block) + kox[nfull & 3], tail);
+        }
+    }
+    return 0;
+}
+// PEANUTS(upstream-candidate) end
 int nvn_swizzle(const nvn_texdesc *d, unsigned level, unsigned layer, const void *src, size_t src_pitch, void *dst) {
     return move(d, level, layer, (uint8_t *)dst, (uint8_t *)src, src_pitch, 0, 0, UINT32_MAX);
 }

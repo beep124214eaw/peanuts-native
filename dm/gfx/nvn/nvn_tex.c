@@ -81,16 +81,27 @@ static int sparse_of(const nvn_texdesc *d) { return (d->flags & 0x20) && !(d->fl
 // height: Yoshi's Crafted World's 192×160 DXT5 loading icon (12 × 5 GOBs) is laid out in 4 GOBs, its 384×384 DXT1 textures (12 GOBs wide, 96 block rows) in 16; read with 8, the icon lost
 // its right half and bottom to the padding
 static int sparse_tile_h(unsigned bpb) { return bpb == 1 ? 5 : bpb == 2 || bpb == 4 ? 4 : bpb == 8 || bpb == 16 ? 3 : -1; }
-// The block height that shapes a sparse texture's 64 KB tiles: the standard one for its block size, or its own when it has a packaged layout or another block size
-static unsigned tile_shape_h(const nvn_texdesc *d, unsigned dpl, fmt_t t, unsigned tileH) {
-    return dpl == 2 && !d->pkg_block_h && sparse_tile_h(t.bpb) >= 0 ? (unsigned)sparse_tile_h(t.bpb) : tileH;
+// PEANUTS(upstream-candidate) begin: standard 64 KB 3D sparse tile block height and depth (Vulkan residencyStandard3DBlockShape / Maxwell NVN):
+// 64x32x32 / 32x32x32 / 32x32x16 / 32x16x16 / 16x16x16 blocks for 1 / 2 / 4 / 8 / 16 bytes per block (log2 h/d = 2/5, 2/5, 2/4, 1/4, 1/4).
+// Metroid Prime 4: Beyond's 1664x448x1344 sparse 3D GI volumes (BC1 0x42 and BC6H 0x50) stream 64 KB bricks in 128x64x16 and 64x64x16 texels (1/4).
+static int sparse_tile_3d(unsigned bpb, unsigned *sh, unsigned *sd) {
+    if (bpb == 1 || bpb == 2) { *sh = 2; *sd = 5; return 1; }
+    if (bpb == 4) { *sh = 2; *sd = 4; return 1; }
+    if (bpb == 8 || bpb == 16) { *sh = 1; *sd = 4; return 1; }
+    return 0;
+}
+static void tile_shape_hd(const nvn_texdesc *d, unsigned dpl, fmt_t t, unsigned tileH, unsigned tileD, unsigned *sh, unsigned *sd) {
+    *sh = tileH; *sd = tileD;
+    if (d->pkg_block_h) return;
+    if (dpl == 2 && sparse_tile_h(t.bpb) >= 0) *sh = (unsigned)sparse_tile_h(t.bpb);
+    else if (dpl == 3) sparse_tile_3d(t.bpb, sh, sd);
 }
 // Offset of level `level` from the start of its layer, and the GOB columns it is laid out with (*gobs, may be NULL)
 static uint64_t level_walk(const nvn_texdesc *d, unsigned level, unsigned dpl, uint32_t w, uint32_t h, uint32_t z,
                            unsigned tileH, unsigned tileD, fmt_t t, uint32_t *gobs) {
     uint32_t sx, sy; samples_xy(d->samples, &sx, &sy);
-    unsigned sh = tile_shape_h(d, dpl, t, tileH);
-    uint32_t tw = 128u >> (sh + tileD); if (!tw) tw = 1;   // GOB columns of a 64 KB tile
+    unsigned sh, sd; tile_shape_hd(d, dpl, t, tileH, tileD, &sh, &sd);   // PEANUTS(upstream-candidate): 3D sparse tile shape
+    uint32_t tw = 128u >> (sh + sd); if (!tw) tw = 1;   // GOB columns of a 64 KB tile
     int tiled = sparse_of(d);   // still in a sparse texture's tiled levels
     uint64_t off = 0;
     for (unsigned i = 0;; i++) {
@@ -100,13 +111,14 @@ static uint64_t level_walk(const nvn_texdesc *d, unsigned level, unsigned dpl, u
         uint32_t lwb = lw * t.bpb;
         unsigned th = adj_tile(tileH, 8, lh), td = adj_tile(tileD, 1, ld);
         uint32_t wg = (lwb + 63) / 64, hg = (lh + 7) / 8;
-        tiled = tiled && lwb >= tw * 64 && lh >= 8u << sh && ld >= 1u << tileD;
+        tiled = tiled && lwb >= tw * 64 && lh >= 8u << sh && ld >= 1u << sd;   // PEANUTS(upstream-candidate): 3D sparse tile depth
         if (tiled) wg = (wg + tw - 1) / tw * tw;
         if (i == level) { if (gobs) *gobs = wg; return off; }
         uint32_t ht = (hg + (1u << th) - 1) >> th, dt = (ld + (1u << td) - 1) >> td;
         off += (uint64_t)wg * ht * dt << (9 + th + td);
     }
 }
+// PEANUTS(upstream-candidate) end
 static uint64_t level_offset(const nvn_texdesc *d, unsigned level, unsigned dpl, uint32_t w, uint32_t h, uint32_t z, unsigned tileH, unsigned tileD, fmt_t t) {
     return level_walk(d, level, dpl, w, h, z, tileH, tileD, t, 0);
 }
@@ -144,13 +156,15 @@ void nvn_tex_layout(const nvn_texdesc *d, nvn_texlayout *o) {
         o->layer_size = o->size = (uint64_t)stride * h;               // the driver counts pixel rows, also for block-compressed formats
         return;
     }
-    unsigned tileH = 0, tileD = 0;
+    unsigned tileH = 0, tileD = 0, sh3 = 0, sd3 = 0;   // PEANUTS(upstream-candidate): 3D sparse tile block height/depth
     if (d->pkg_block_h) {                                             // packaged byte 0: low nibble block height, high nibble block depth
         unsigned pl = (unsigned)(d->pkg_block_h - 1) & 0xff;
         if (dpl >= 2) tileH = pl & 0xf;
         if (dpl == 3) tileD = pl >> 4;
     } else if (dpl == 2 && sparse_of(d) && sparse_tile_h(t.bpb) >= 0 && blk(w * sx, t.bw) * t.bpb >= (128u >> sparse_tile_h(t.bpb)) * 64
                && blk(h * sy, t.bh) >= 8u << sparse_tile_h(t.bpb)) tileH = (unsigned)sparse_tile_h(t.bpb);
+    else if (dpl == 3 && sparse_of(d) && sparse_tile_3d(t.bpb, &sh3, &sd3) && blk(w * sx, t.bw) * t.bpb >= (128u >> (sh3 + sd3)) * 64
+               && blk(h * sy, t.bh) >= 8u << sh3 && z >= 1u << sd3) { tileH = sh3; tileD = sd3; }   // PEANUTS(upstream-candidate): 3D sparse tile block height/depth
     else if (dpl == 2) { uint32_t ah = blk(h * sy, t.bh); tileH = pick_tile(ah * 3 / 16); }
     else if (dpl == 3) tileD = pick_tile(z + z / 2);
     uint64_t ls = layer_bytes(d, dpl, layered, w, h, z, tileH, tileD, t);
@@ -224,14 +238,16 @@ int nvn_tex_sparse_tiles(const nvn_texdesc *d, uint32_t *tw, uint32_t *th, uint3
     if (!sparse_of(d) || !t.bpb) return 0;
     uint32_t sx, sy; samples_xy(d->samples, &sx, &sy);
     nvn_texlayout L; nvn_tex_layout(d, &L);
-    unsigned sh = tile_shape_h(d, dpl, t, L.tileH);
-    uint32_t gw = 128u >> (sh + L.tileD); if (!gw) gw = 1;   // GOB columns of a tile, as level_walk
-    *tw = gw * 64 / t.bpb * t.bw / sx; *th = dpl >= 2 ? (8u << sh) * t.bh / sy : 1; *td = dpl >= 3 ? 1u << L.tileD : 1;
+    // PEANUTS(upstream-candidate) begin: 3D sparse tile shape (tile_shape_hd)
+    unsigned sh, sd; tile_shape_hd(d, dpl, t, L.tileH, L.tileD, &sh, &sd);
+    uint32_t gw = 128u >> (sh + sd); if (!gw) gw = 1;   // GOB columns of a tile, as level_walk
+    *tw = gw * 64 / t.bpb * t.bw / sx; *th = dpl >= 2 ? (8u << sh) * t.bh / sy : 1; *td = dpl >= 3 ? 1u << sd : 1;
     unsigned levels = d->levels ? d->levels : 1, n = 0;
     for (; n < levels; n++) {   // the same test as level_walk's: a level at least one tile wide, high and deep
         uint32_t lwb = blk(mip(w * sx, n), t.bw) * t.bpb, lh = dpl >= 2 ? blk(mip(h * sy, n), t.bh) : 1, ld = dpl >= 3 ? mip(z, n) : 1;
-        if (lwb < gw * 64 || lh < 8u << sh || ld < 1u << L.tileD) break;
+        if (lwb < gw * 64 || lh < 8u << sh || ld < 1u << sd) break;
     }
+    // PEANUTS(upstream-candidate) end
     return (int)n;
 }
 

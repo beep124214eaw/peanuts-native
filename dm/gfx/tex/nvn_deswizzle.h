@@ -16,6 +16,14 @@ int nvn_deswizzle_block_rows(const nvn_texdesc *d, unsigned level);
 // A level's bands (not 3D): band k is block rows [k * band_rows, (k + 1) * band_rows) (one row of GOB blocks), stored in bytes [k * band_bytes, (k + 1) * band_bytes) from the level
 // and layer's start, so nvn_deswizzle_rows over a band reads only those bytes (the Vulkan replay uploads a sparse texture's mapped bands only). -1 where nvn_deswizzle refuses it or for 3D
 int nvn_deswizzle_bands(const nvn_texdesc *d, unsigned level, uint32_t *band_rows, uint64_t *band_bytes);
+// PEANUTS(upstream-candidate) begin: 3D block-linear bands and sub-box decode for partial sparse 3D uploads (vka_tex.c).
+// A 3D level is laid out as Z-slabs of band_slices slices (slab_bytes each), each Z-slab as Y-bands of band_rows block rows (band_bytes each):
+// band (tz, ty) lies in bytes [tz * slab_bytes + ty * band_bytes, +band_bytes) from the level's start. -1 where nvn_deswizzle refuses it or not 3D.
+int nvn_deswizzle_3d_bands(const nvn_texdesc *d, unsigned level, uint32_t *band_rows, uint32_t *band_slices, uint64_t *band_bytes, uint64_t *slab_bytes);
+// Decode block rows [y0, y1) and depth slices [z0, z1) of a level from src_band (the contiguous storage bytes starting at src_off bytes into the level)
+// into tightly-packed linear dst_linear where slice z in [z0, z1), block row y in [y0, y1) sits at ((z - z0) * (y1 - y0) + (y - y0)) * dst_pitch.
+int nvn_deswizzle_box(const nvn_texdesc *d, unsigned level, unsigned layer, const void *src_band, uint64_t src_off, void *dst_linear, size_t dst_pitch, uint32_t y0, uint32_t y1, uint32_t z0, uint32_t z1);
+// PEANUTS(upstream-candidate) end
 // Reverse (for unit test round trips): linear src_linear → written into the corresponding level / layer of the whole-texture storage dst_storage
 int nvn_swizzle(const nvn_texdesc *d, unsigned level, unsigned layer, const void *src_linear, size_t src_pitch, void *dst_storage);
 // Single-point address: within this level and layer, linear (x byte, y block row, z slice) → block-linear byte offset relative to the start of this level and layer (unit tests verify against hand calculation).

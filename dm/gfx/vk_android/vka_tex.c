@@ -1303,6 +1303,35 @@ static int zero_rows(vka_img *im, VkCommandBuffer cb, uint32_t i, uint32_t ly, u
     if (n) vk.vkCmdCopyBufferToImage(cb, g_zbuf, im->img, VK_IMAGE_LAYOUT_GENERAL, n, rg);
     return 1;
 }
+// PEANUTS(upstream-candidate) begin: block rows [y0, y1) and depth slices [z0, z1) of a 3D image level i as zero texels from g_zbuf (zero CPU malloc / zero staging).
+static int zero_3d(vka_img *im, VkCommandBuffer cb, uint32_t i, uint32_t w, uint32_t h, uint32_t bx, size_t pitch, uint32_t y0, uint32_t y1, uint32_t z0, uint32_t z1) {
+    const vka_fmt *f = &im->f;
+    if (y0 >= y1 || z0 >= z1 || !pitch || !zero_src()) return 0;
+    size_t slice_bytes = (size_t)(y1 - y0) * pitch;
+    VkDeviceSize zoff = is_astc(f->vk) ? ZHALF : 0;
+    VkBufferImageCopy rg[64]; uint32_t n = 0;
+    if (slice_bytes <= ZHALF) {
+        uint32_t per_z = (uint32_t)(ZHALF / slice_bytes), py0 = y0 * f->bh, py1 = y1 * f->bh > h ? h : y1 * f->bh;
+        for (uint32_t z = z0; z < z1; z += per_z) {
+            uint32_t ze = z + per_z < z1 ? z + per_z : z1;
+            rg[n++] = (VkBufferImageCopy){zoff, bx * f->bw, (y1 - y0) * f->bh, {im->aspect, i, 0, 1}, {0, (int32_t)py0, (int32_t)z}, {w, py1 - py0, ze - z}};
+            if (n == 64) { vk.vkCmdCopyBufferToImage(cb, g_zbuf, im->img, VK_IMAGE_LAYOUT_GENERAL, n, rg); n = 0; }
+        }
+    } else {
+        uint32_t per_y = (uint32_t)(ZHALF / pitch);
+        if (!per_y) return 0;
+        for (uint32_t z = z0; z < z1; z++) {
+            for (uint32_t y = y0; y < y1; y += per_y) {
+                uint32_t ye = y + per_y < y1 ? y + per_y : y1, py0 = y * f->bh, py1 = ye * f->bh > h ? h : ye * f->bh;
+                rg[n++] = (VkBufferImageCopy){zoff, bx * f->bw, 0, {im->aspect, i, 0, 1}, {0, (int32_t)py0, (int32_t)z}, {w, py1 - py0, 1}};
+                if (n == 64) { vk.vkCmdCopyBufferToImage(cb, g_zbuf, im->img, VK_IMAGE_LAYOUT_GENERAL, n, rg); n = 0; }
+            }
+        }
+    }
+    if (n) vk.vkCmdCopyBufferToImage(cb, g_zbuf, im->img, VK_IMAGE_LAYOUT_GENERAL, n, rg);
+    return 1;
+}
+// PEANUTS(upstream-candidate) end
 // Tiles across image level i of a sparse residency image (its tile width in texels from the format's granularity)
 static uint32_t rs_ntx(const vka_img *im, uint32_t i) { uint32_t w = im->w >> i ? im->w >> i : 1; return (w + im->rs_tw - 1) / im->rs_tw; }
 // Image level i is bound tile by tile, and its bands are its rows of 64 KB tiles (one band = one tile high, tiles across x 64 KB): 1. A tiled level whose bands are not that
@@ -1340,6 +1369,95 @@ static void copy_bound(vka_img *im, VkCommandBuffer cb, const vka_span *s, uint3
 // band as zero texels): the staging is about what is mapped, never a whole level (Mario Kart World 1.8.0's 6144x6144 RGBA8 array levels, 144 MiB each, have about half of
 // their pages mapped at boot, and its 8192x8192 x68 arrays' levels a few MiB in all). 3D textures go by whole levels, as before. Each run is a point where the upload
 // batch may go to the queue (vka_up_point)
+// PEANUTS(upstream-candidate) begin: 3D sparse upload by Z-slabs and (tz, ty) block-linear bands (only mapped/changed bands are gathered and deswizzled; unmapped regions are zeroed via zero_3d).
+static int upload_sparse_3d_level(vka_img *im, VkCommandBuffer *cb_io, uint32_t i, uint32_t lv, uint32_t w, uint32_t h, uint32_t bx, uint32_t by, size_t pitch,
+                                  uint64_t off, uint64_t len, uint64_t gen, uint64_t stamp, int all,
+                                  uint8_t **part_io, uint64_t *cap_io, uint8_t **bst_io, uint32_t *bst_cap_io,
+                                  uint64_t *up_io, uint64_t *mapped_io, uint64_t *zeroed_io, int *any_io) {
+    const nvn_texdesc *d = &im->d; const vka_fmt *f = &im->f; uint64_t mem = (uint64_t)(uintptr_t)im->mem;
+    uint32_t dz = im->depth >> i ? im->depth >> i : 1;
+    uint32_t brows = 0, bslices = 0; uint64_t bbytes = 0, sbytes = 0;
+    if (nvn_deswizzle_block_rows(d, lv) != (int)by || nvn_deswizzle_3d_bands(d, lv, &brows, &bslices, &bbytes, &sbytes) || !bbytes || !sbytes) return 0;
+    uint32_t nz = (dz + bslices - 1) / bslices, ny = (by + brows - 1) / brows;
+    uint8_t *sst = malloc(nz ? nz : 1);
+    if (!sst) { VRED("sparse 3D texture serial %llu: slab states not allocated", (unsigned long long)im->serial); *cb_io = VK_NULL_HANDLE; return 1; }
+    if (*bst_cap_io < ny) {
+        free(*bst_io); *bst_cap_io = ny;
+        if (!(*bst_io = malloc(ny ? ny : 1))) { *bst_cap_io = 0; free(sst); VRED("sparse 3D texture serial %llu: band states not allocated", (unsigned long long)im->serial); *cb_io = VK_NULL_HANDLE; return 1; }
+    }
+    uint8_t *bst = *bst_io;
+    for (uint32_t tz = 0; tz < nz; tz++) {
+        uint64_t so = (uint64_t)tz * sbytes, sl = so < len ? (len - so < sbytes ? len - so : sbytes) : 0;
+        if (!sl) sst[tz] = (uint8_t)(all ? 1 : 0);
+        else if (!all && !nvn_sparse_since(im->vpool, mem + off + so, sl, gen, stamp)) sst[tz] = 0;
+        else sst[tz] = (uint8_t)(nvn_sparse_any(im->vpool, mem + off + so, sl) ? 2 : 1);
+    }
+    VkCommandBuffer cb = *cb_io;
+    for (uint32_t tz = 0; tz < nz && cb; ) {
+        if (sst[tz] == 0) { tz++; continue; }
+        if (sst[tz] == 1) {
+            uint32_t tz1 = tz + 1; while (tz1 < nz && sst[tz1] == 1) tz1++;
+            uint32_t z0 = tz * bslices, z1 = tz1 * bslices < dz ? tz1 * bslices : dz;
+            *any_io = 1;
+            uint64_t sz = (uint64_t)by * pitch * (z1 - z0);
+            if (zero_3d(im, cb, i, w, h, bx, pitch, 0, by, z0, z1)) { *zeroed_io += sz; cb = vka_up_point(cb); tz = tz1; continue; }
+            for (uint32_t z = z0; z < z1 && cb; z++) {
+                size_t slsz = (size_t)by * pitch;
+                vka_span s; if (!vka_scratch(slsz, 16, &s)) { VRED("sparse 3D texture serial %llu: no scratch memory for zero slice %u (%zu bytes)", (unsigned long long)im->serial, z, slsz); cb = VK_NULL_HANDLE; break; }
+                if (is_astc(f->vk)) for (size_t q = 0; q + 16 <= slsz; q += 16) memcpy(s.ptr + q, k_astc_zero, 16); else memset(s.ptr, 0, slsz);
+                VkBufferImageCopy c = {s.off, bx * f->bw, by * f->bh, {im->aspect, i, 0, 1}, {0, 0, (int32_t)z}, {w, h, 1}};
+                vk.vkCmdCopyBufferToImage(cb, s.buf, im->img, VK_IMAGE_LAYOUT_GENERAL, 1, &c);
+                *zeroed_io += slsz; cb = vka_up_point(cb);
+            }
+            tz = tz1; continue;
+        }
+        uint32_t z0 = tz * bslices, z1 = (tz + 1) * bslices < dz ? (tz + 1) * bslices : dz, zcnt = z1 - z0;
+        uint64_t slab_base = (uint64_t)tz * sbytes;
+        for (uint32_t ty = 0; ty < ny; ty++) {
+            uint64_t bo = slab_base + (uint64_t)ty * bbytes, bl = bo < len ? (len - bo < bbytes ? len - bo : bbytes) : 0;
+            if (!bl) bst[ty] = (uint8_t)(all ? 1 : 0);
+            else if (!all && !nvn_sparse_since(im->vpool, mem + off + bo, bl, gen, stamp)) bst[ty] = 0;
+            else bst[ty] = (uint8_t)(nvn_sparse_any(im->vpool, mem + off + bo, bl) ? 2 : 1);
+        }
+        for (uint32_t k = 0, k1; k < ny && cb; k = k1) {
+            int st = bst[k]; k1 = k + 1;
+            if (!st) continue;
+            size_t band_lin = (size_t)brows * pitch * zcnt;
+            size_t maxrun = 16u << 20; if (maxrun < band_lin) maxrun = band_lin;
+            while (k1 < ny && bst[k1] == st && (st == 1 || (size_t)(k1 + 1 - k) * band_lin <= maxrun)) k1++;
+            uint32_t y0 = k * brows, y1 = k1 * brows < by ? k1 * brows : by;
+            uint32_t py0 = y0 * f->bh, py1 = y1 * f->bh > h ? h : y1 * f->bh;
+            size_t sz = (size_t)(y1 - y0) * pitch * zcnt;
+            *any_io = 1;
+            if (st == 1 && zero_3d(im, cb, i, w, h, bx, pitch, y0, y1, z0, z1)) { *zeroed_io += sz; continue; }
+            vka_span s; if (!vka_scratch(sz, 16, &s)) { VRED("sparse 3D texture serial %llu: no scratch memory for level %u slab %u (%zu bytes)", (unsigned long long)im->serial, lv, tz, sz); cb = VK_NULL_HANDLE; break; }
+            if (st == 1) {
+                if (is_astc(f->vk)) for (size_t q = 0; q + 16 <= sz; q += 16) memcpy(s.ptr + q, k_astc_zero, 16); else memset(s.ptr, 0, sz);
+                *zeroed_io += sz;
+            } else {
+                uint64_t rel = slab_base + (uint64_t)k * bbytes, sl = (uint64_t)(k1 - k) * bbytes;
+                if (rel + sl > len) sl = rel < len ? len - rel : 0;
+                if (sl > *cap_io) {
+                    free(*part_io); *cap_io = sl;
+                    if (!(*part_io = malloc((size_t)*cap_io))) { *cap_io = 0; VRED("sparse 3D texture serial %llu: copy of %llu bytes not allocated", (unsigned long long)im->serial, (unsigned long long)sl); cb = VK_NULL_HANDLE; break; }
+                }
+                *mapped_io += sl - nvn_sparse_copy(im->vpool, *part_io, mem + off + rel, sl);
+                if (is_astc(f->vk)) astc_zero_blocks(*part_io, (size_t)sl);
+                if (nvn_deswizzle_box(d, lv, 0, *part_io, rel, s.ptr, pitch, y0, y1, z0, z1)) {
+                    VRED_ONCE("texture serial %llu format %#x target %d: no CPU 3D box deswizzle", (unsigned long long)im->serial, d->format, d->target); cb = VK_NULL_HANDLE; break; }
+                *up_io += sz;
+            }
+            VkBufferImageCopy c = {s.off, bx * f->bw, (y1 - y0) * f->bh, {im->aspect, i, 0, 1}, {0, (int32_t)py0, (int32_t)z0}, {w, py1 - py0, zcnt}};
+            vk.vkCmdCopyBufferToImage(cb, s.buf, im->img, VK_IMAGE_LAYOUT_GENERAL, 1, &c);
+            cb = vka_up_point(cb);
+        }
+        tz++;
+    }
+    free(sst);
+    *cb_io = cb;
+    return 1;
+}
+// PEANUTS(upstream-candidate) end
 static void upload_sparse_parts(vka_img *im, VkCommandBuffer cb, uint64_t gen, uint64_t stamp, int all, int bind_only) {
     const nvn_texdesc *d = &im->d; const vka_fmt *f = &im->f; uint64_t mem = (uint64_t)(uintptr_t)im->mem;
     uint8_t *part = NULL, *bst = NULL; uint64_t cap = 0, up = 0, mapped = 0, zeroed = 0; unsigned nsub = 0, nzero = 0; uint32_t bst_cap = 0;
@@ -1354,6 +1472,14 @@ static void upload_sparse_parts(vka_img *im, VkCommandBuffer cb, uint64_t gen, u
         for (uint32_t ly = 0; ly < im->layers && cb; ly++) {
             uint64_t off, len; sub_range(d, &im->L, lv, ly, &off, &len);
             if (!len || (!all && !nvn_sparse_since(im->vpool, mem + off, len, gen, stamp))) continue;
+            // PEANUTS(upstream-candidate): 3D sparse textures upload by Z-slabs and (tz, ty) bands instead of staging the entire volume.
+            if (is3d && !bind_only) {
+                int any3d = 0;
+                if (upload_sparse_3d_level(im, &cb, i, lv, w, h, bx, by, pitch, off, len, gen, stamp, all, &part, &cap, &bst, &bst_cap, &up, &mapped, &zeroed, &any3d)) {
+                    nsub += any3d; if (any3d && !nvn_sparse_any(im->vpool, mem + off, len)) nzero++;
+                    continue;
+                }
+            }
             uint32_t nb = band_bytes ? (by + band_rows - 1) / band_rows : 1;
             // Band k: 0 = left alone, 1 = zero texels, 2 = from the page table
             #define BAND_OFF(k) ((uint64_t)(k) * band_bytes)
