@@ -159,6 +159,7 @@ not edited (see table above).
 | `scripts/pack_android.py`, `docs/reference/packing.md`, `dm/games/0100F7E00C70E000/README.md` | marked `PEANUTS(upstream-candidate)` (2026-11-25, issue #495): `copy_time` (block), its calls in `copy_counted` and `pack_shaders`, the `errno` import; the reference entry and Hogwarts Legacy's "Found on this game" line | **yes** (summary 14) |
 | `docs/guides/pc-mac-packing.md` | marked (`<!-- PEANUTS begin/end -->` section: send the pack to the phone) | no (Peanuts-specific) |
 | `dm/games/0100EB100AB42000/` (new: `game.tsv`, `README.md`, the shader tables) + its row in `dm/games/README.md` | marked (`game.tsv`, the note, the row); tables allow-listed in `peanuts/upstream-unmarked.txt` | could be, once it plays: Banana Native has no profile for FINAL FANTASY XII THE ZODIAC AGE (plays on the Android test app on Turnip; the system driver shows the texture issues known from other games) |
+| `dm/games/010019A01E2F2000/` (new: `game.tsv`, `README.md`, the 8 shader tables) + its row in `dm/games/README.md` | marked (`game.tsv`, the note, the row); 8 generated shader tables allow-listed in `peanuts/upstream-unmarked.txt` | could be, once it plays: Banana Native has no profile for Metroid Prime 4: Beyond (provisional: offline-analyzed and split on a PC, not run on a device) |
 
 ## Generic host runtime-profile sites
 
@@ -3045,3 +3046,17 @@ Review of the first version (igawa6, 2026-11-24): the thermal cap reached every 
 | `android/app/src/main/java/dev/peanuts/ui/GameControls.java`, `StatsView.java` | 1, 1 | `Host.heldForHeat`; the cap pill's "30 FPS (HOT)" | Peanuts' own files |
 
 Tests: `dm/host/tests/t_fpslock.c` (new `thermal_check`: a limit of 45, 60 or 120 holds 30 while hot, 20 and 30 stay, no limit stays 0, the cap is asked at 30 and at none, a limit raised after cooling is not held, a frame step holds 30) and `t_resolution`, built with the NDK for arm64 Android and run under qemu (the version of `limit_raw` that skipped the check at 30 or less fails `thermal_check`); the Python suite and `env_switches.py --check` with the same results as on 0.1.8 itself. On the Galaxy S24 Ultra (first version), Hogsmeade, the same scripted minute of walking: before, interval 1, 16-37 fps, two 2.8 s freezes at pipeline cache saves of 4.5 s; Game owned, docked, interval 2 at 30 fps with four 1.2-3 s freezes at low-memory-killer bursts; Game owned, handheld, two minutes at 30.0 fps, interval 2 100 %, no frame over 135 ms, thermal status 1-2. Upstream candidate: yes (the thermal state, the limit and the cache saves are upstream's code).
+
+### Metroid Prime 4: Beyond (`010019A01E2F2000`): provisional profile and Retro Studios RFRM/SNVN Zstd reader (2026-11-26)
+
+Provisional Switch 1 profile for Metroid Prime 4: Beyond (base `1.0.0` / `v0` on SDK 19.3.13 and update `1.1.0` / `v131072` on SDK 19.3.15), offline-analyzed and split on a PC (not yet run on a device). Retro Studios' RFRM/PACK/SNVN shader containers evolved from Metroid Prime Remastered: 60-byte `ADIR` entries across all 442 `PACK` archives (including `Patch/Z_198_NXPatch.pak.patch`), Zstd-compressed `MTRL` bodies, Zstd-compressed `SNVN` program records with 4-byte-aligned `nctl` for SDK 19+ GLSLC extra tail sections (`0x88c`/`0x94c`), and 8-byte inter-stage control alignment.
+
+| File | Hunks | Change | Marker |
+|---|---|---|---|
+| `dm/gfx/tools/shader_split.py` | 2 | `snvn_records` (Zstd stream support via `zstd_mod()`, 4-byte `nctl` alignment, 8-byte inter-stage control alignment) and `rfrm_shaders` (60-byte `ADIR` entries, Zstd-wrapped `MTRL` bodies) | `# PEANUTS(upstream-candidate) begin`/`end` |
+| `dm/tools/tests/test_retro_rfrm_mp4.py` (new) | whole file | 4 synthetic unit tests covering MP4 60-byte `ADIR`, Zstd `MTRL`/`SNVN`, 8-byte inter-stage alignment, spurious Zstd magic guard, and MPR/DKCTF regressions | `PEANUTS(upstream-candidate)` header |
+| `dm/games/010019A01E2F2000/game.tsv`, `README.md` (new) | whole files | provisional profile (`v0` + `v131072`, `package v131072`, 4 GB Switch 1 layout verified from `nninitStartup`, `sys_resource 0x0`) and RE notes | `# PEANUTS:` / `<!-- PEANUTS: -->` |
+| `dm/games/010019A01E2F2000/{shader_map,shader_facts,shader_pairs,pso_pairs,shader_files,pso_manifest,bf_want}.tsv`, `shader_map.tsv.conflicts.tsv` (new) | generated | 259,989 unique shaders (`129,992` vs, `129,972` ps, `19` gs, `6` cs; `129,972` pairs) across 146 RomFS files; 259,989/259,989 translated to 330,231 `spirv-val`-valid Vulkan SPIR-V modules (`dmsh_vk.lib` 4,047.8 MB, `--check` PASS) | allow-listed in `peanuts/upstream-unmarked.txt` |
+| `dm/games/README.md` | 1 | alphabetical games table row for Metroid Prime 4: Beyond (`010019A01E2F2000`) | `<!-- PEANUTS: Peanuts-only profile, provisional -->` |
+
+Upstream candidate: yes for `dm/gfx/tools/shader_split.py` and `dm/tools/tests/test_retro_rfrm_mp4.py` (general Retro Studios RFRM/SNVN reader extensions, no shader-chain digest impact); profile itself once verified on device.
