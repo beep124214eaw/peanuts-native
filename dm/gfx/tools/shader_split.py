@@ -1653,14 +1653,28 @@ def snvn_records(d, a, b, label, e='>'):
     The tables before the records differ between files (MaterialArchive.arc's SNVN has one of 1,374 (offset, length) pairs, a material's has none), so the records are found by their
     own lengths: a zlib header whose preceding 13 bytes give a stream that ends at exactly that length and inflates to exactly code + control bytes. → [(offset, [(ctl, code), …])]"""
     import zlib
+    # PEANUTS(upstream-candidate) begin: Retro Studios SNVN zstd records (Metroid Prime 4: Beyond) — zstd frames alongside zlib (zstd_mod() deferred until a 13-byte header passes), 4-byte-aligned nctl for SDK 19+ GLSLC extra tail (0x88c/0x94c), and 8-byte inter-stage control alignment
+    zstd_m = None
+    has_zstd = d.find(ZSTD_MAGIC, a, b) >= 0
     out, i = [], a + 12
-    while (i := d.find(b'\x78', i + 1, b)) >= 0:
+    while True:
+        is_ = d.find(ZSTD_MAGIC, i + 1, b) if has_zstd else -1
+        iz = d.find(b'\x78', i + 1, is_ if is_ >= 0 else b)
+        if iz < 0 and is_ < 0: break
+        if iz >= 0: i, is_zstd = iz, False
+        else: i, is_zstd = is_, True
         ncode, nctl, _, nz = struct.unpack_from(e + 'IIBI', d, i - 13)
-        if not (nctl and not nctl % 0x40 and nctl < 1 << 20 and ncode < 1 << 24 and 0 < nz <= b - i): continue
-        z = zlib.decompressobj()
-        try: y = z.decompress(d[i:i + nz])
-        except zlib.error: continue
-        if not z.eof or z.unused_data or len(y) != ncode + nctl: continue
+        if not (nctl and not nctl % 4 and nctl < 1 << 20 and ncode < 1 << 24 and 0 < nz <= b - i): continue
+        if is_zstd:
+            if zstd_m is None: zstd_m = zstd_mod()
+            try: y = zstd_m.decompress(d[i:i + nz])
+            except (zstd_m.ZstdError, ValueError): continue
+            if len(y) != ncode + nctl: continue
+        else:
+            z = zlib.decompressobj()
+            try: y = z.decompress(d[i:i + nz])
+            except zlib.error: continue
+            if not z.eof or z.unused_data or len(y) != ncode + nctl: continue
         stages, k, c = [], 0, ncode
         while c < len(y):
             if y[c:c + 4] != CTL_MAGIC: red(f'{label} SNVN record @{i:#x}: no control section at {c:#x}')
@@ -1668,8 +1682,10 @@ def snvn_records(d, a, b, label, e='>'):
             x, xn = struct.unpack_from('<II', y, c + 0x7e8)   # data GLSLC put after the section, not in its own length: 4 vertex stages of Metroid Prime Remastered's
             if xn and x >= n: n = x + xn                       # MaterialArchive.arc have 16 12-byte entries at +0x880 (+0x7e8 0x880, +0x7ec 0xc0, +0x7f0 16)
             stages.append((y[c:c + n], y[k:k + nk])); k += nk; c += n
+            if c < len(y) and (c - ncode) & 7: c += 8 - ((c - ncode) & 7)
         if k != ncode: red(f'{label} SNVN record @{i:#x}: the code areas end at {k:#x}, the control sections start at {ncode:#x}')
         out.append((i, stages)); i += nz - 1
+    # PEANUTS(upstream-candidate) end
     return out
 
 def snvn_shaders(d, label):
@@ -1733,16 +1749,19 @@ def rfrm_shaders(d, label):
     _, _, end, o = rfrm_chunk(d, a)
     n = struct.unpack_from(o + 'I', d, a + 0x18)[0]
     size = (end - a - 0x1c) // n if n else 36
-    if size not in (36, 52) or a + 0x1c + n * size != end: red(f'{label}: ADIR of {n} entries in {end - a - 0x1c:#x} bytes, neither 36 nor 52 bytes each')
+    # PEANUTS(upstream-candidate) begin: Metroid Prime 4: Beyond 60-byte ADIR entries (52-byte layout + trailing u64) and zstd-wrapped MTRL resources
+    if size not in (36, 52, 60) or a + 0x1c + n * size != end: red(f'{label}: ADIR of {n} entries in {end - a - 0x1c:#x} bytes, not 36, 52 or 60 bytes each')
     for i in range(n):
         e = a + 0x1c + size * i
         if d[e:e + 4] != b'MTRL': continue
-        off, ln = struct.unpack_from(o + 'QQ', d, e + (28 if size == 52 else 20))
-        stored = struct.unpack_from(o + 'Q', d, e + 44)[0] if size == 52 else ln
+        off, ln = struct.unpack_from(o + 'QQ', d, e + (28 if size >= 52 else 20))
+        stored = struct.unpack_from(o + 'Q', d, e + 44)[0] if size >= 52 else ln
         if stored != ln: red(f'{label}: MTRL resource {d[e + 4:e + 20].hex()} is stored compressed ({stored:#x} of {ln:#x} bytes), which this reader does not decode')
         r = d[off:off + ln]
         if r[:4] != RFRM: red(f'{label}: MTRL resource {d[e + 4:e + 20].hex()} is not an RFRM form')
-        out += snvn_shaders(zlib.decompress(r[0x20:]) if r[0x20:0x21] == b'\x78' else r, f'{label}/{d[e + 4:e + 20].hex()}')
+        body = zlib.decompress(r[0x20:]) if r[0x20:0x21] == b'\x78' else zstd_mod().decompress(r[0x20:]) if r[0x20:0x24] == ZSTD_MAGIC else r
+        out += snvn_shaders(body, f'{label}/{d[e + 4:e + 20].hex()}')
+    # PEANUTS(upstream-candidate) end
     return out
 
 GFPAK = b'GFLXPACK'
