@@ -4,7 +4,7 @@
 
 Base 1.0.0 (`v0`, SDK 19.3.13) and update 1.1.0 (`v131072`, SDK 19.3.15). **Retro Studios' engine** (little-endian `RFRM` forms, 60-byte `ADIR` entries, Zstd-compressed `MTRL` bodies and `SNVN` program records), rendering with **NVN**. Modules `main`, `subsdk0` (`NintendoSDK_movie`) and `sdk`. Sibling profiles: [Metroid Prime Remastered](../010012101468C000/README.md) (SDK 12.3.1) and [Donkey Kong Country: Tropical Freeze](../0100C1F0051B6000/README.md) (SDK 4.4.0). Unlike those two titles, `main` is stripped of C++ exports (30 dynamic exports: `nnMain`, `nninitStartup`, and standard allocator entry points).
 
-**Status: provisional, offline-analyzed, split, and Vulkan SPIR-V translated/validated on a PC; not yet run on a device.** The profile is not in any list of supported games.
+**Status: provisional, first live Android Turnip boot verified to 3D gameplay (60.2 fps); three P0 rendering/stall fixes landed below and pending on-device re-test.** The profile is not in any list of supported games.
 
 ## Builds
 
@@ -66,8 +66,19 @@ From `scripts/build_ipa_from_nsp.py --survey-only` on 1.1.0 (`v131072`):
 - `subsdk0`: 877,273 instructions decoded (3 undecodable words), 9,787 `x18` uses; rewritten cleanly (10 spin gates, 0 cuts, 0 `[RED]`).
 - `sdk`: 1,653,166 instructions decoded (2 undecodable words), 14,860 `x18` uses, 123 `mrs tpidrro_el0`, 58 `svc`, 40 `mrs cntpct_el0`, 3 `msr tpidr_el0`, 2 `mrs tpidr_el0`; rewritten cleanly (2 `MATCH_CUTS` cuts, 5 obs, 3 spin gates, 0 `[RED]`).
 
+## Live Android bring-up (Turnip)
+
+First run on Adreno 840 (Vulkan 1.4.367, Turnip Gen8 V39-patched, `v131072` over `DM_NSP_ROMFS` mounting 468 RomFS entries):
+
+- **Boot, audio, video & 3D frame loop**: Reached Volt Forge 3D gameplay on first try at **60.2 fps locked** (p50 16.61 ms, p95 16.88 ms, GPU 2.04 ms, recording 1.11 ms, 102–106 draws / 49–50 render passes per frame, 92 graphics + 6 compute pipelines, 0 failed), with 1080p AVC hardware movie decode (`c2.qti.avc.decoder`) and 48 kHz AAudio working cleanly. 15 fragment shaders hit automatic runtime integer-texture retyping (`uint`) with 0 failures, and `serial 5619` (`88×51` RGBA16F `flags 0`) upgraded cleanly to storage use.
+- **Resolved (general host/Vulkan fixes landed, pending on-device re-test)**:
+  - **Pitch-black Samus silhouette & corrupted dynamic render targets**: `nvnTextureBuilderGetSwizzle` was unimplemented (`×13` `[RED]`). `main+0x1eae50` reads the builder swizzle back at `main+0x1eaf38` into `[tex+0xc8..0xcb]`, and dynamic target resizes (`main+0xa1dca8 -> main+0x1eb130`) feed those four bytes back to `nvnTextureBuilderSetSwizzle`; uninitialized stack bytes `(0, 0, -24, 11)` masked to `(ZERO, ZERO, ZERO, G)`, which `vka_tex.c:3433` applied to `VkImageViewCreateInfo.components` (zeroing RGB). Fixed by implementing `nvnTextureBuilderGetSwizzle` in `dm/gfx/nvn/hle_nvn.c`.
+  - **Scrambled 3D sparse GI/lightmap volumes**: `main+0xda8154` / `main+0x8a4030` create 6 sparse 3D GI volumes (`1664×448×1344`, `flags 0x20`, virtual pool `flags 0x221`: 1× `0x50` `BPTC_UFLOAT` BC6H with `64×64×16` tiles and 5× `0x42` `RGBA_DXT1` BC1 with `128×64×16` tiles, `tileH=1, tileD=4`, CPU-filled 64 KiB bricks, `SetPackagedTextureLayout` unused). `nvn_tex.c` previously left `tileH=0, tileD=4` for 3D sparse textures (`256×32×16` BC1 / `128×32×16` BC6H), scrambling brick coordinates and GOB deswizzle across 37–39 draws/frame and adding 184 MiB of bogus BC1 width padding. Fixed in `dm/gfx/nvn/nvn_tex.c` (`sparse_tile_3d` / `tile_shape_hd`).
+  - **4.5 s area-entry freeze & 5.07 GiB GPU spike**: Adreno 840 Turnip reports `sparseResidencyImage3D = 0`, and `vka_tex.c` disabled banding for `NVN_TEXTURE_TARGET_3D`, staging all 3,344.5 MiB (`478–956 MiB` per volume, `1,004 MiB` scratch, 1.39M minor page faults) when only `0.4 MiB` per volume was mapped (and re-staging whole volumes on incremental tile streams). Fixed with hierarchical Z-slab / `(tz, ty)` Y-band partial 3D uploads (`nvn_deswizzle_3d_bands` + `nvn_deswizzle_box` + `zero_3d()` in `dm/gfx/tex/nvn_deswizzle.{h,c}` and `dm/gfx/vk_android/vka_tex.c`).
+- **Benign `[RED]` lines observed**: `nvnInstallGlobalDebugCallback` (looked up once via `nvnBootstrapLoader` at `main+0xa20f58`, never called); virtual pool `flags 0x221` physical-page aliasing notice (`hle_nvn.c:2799`, while `v->pt` already populates the 4 KiB page table used by `nvn_sparse_*` for MP4's CPU-filled sparse 3D textures).
+
 ## Open
 
-- Not yet booted or played on any device (Android Turnip or system driver, or Mac).
-- Runtime memory footprint, rendering correctness (depth mode, sample shading / `PIXLD`, volumetric fog / image stores, dual-source blending `dual_want.tsv` if needed), frame pacing, audio, movie playback (`subsdk0`), and save handling remain unverified.
-- `bf_want.tsv` and `pso_manifest.tsv` are empty; no `vk_prewarm.bin` or `readiness.tsv` yet.
+- Re-test on device (Turnip Gen8 V39-patched and Qualcomm system driver) with the three P0 host/Vulkan fixes above to verify visuals (Samus armor, Volt Forge GI/lighting, effects) and elimination of the 4.5 s area-entry freeze.
+- Six `MaterialArchive.arc` pixel shaders (`ps_material.bin#268,#269,#272,#273,#276,#277`, e.g. `767b6c397c983eab` binding 263) miss `BindlessToArray`'s `CombinedSamplerRecords` pattern and fall back to a flat 32-entry `c3+0` `TEX_UBO` array, reading material floats (`0x3eaaaaab` → ID `699051`) as unbound texture IDs and clamping strided `+0xe0` records ≥ 1; evaluate visual impact after the P0 re-test before considering any `dmsh_xlate` / `DMSH_CHAIN` change.
+- `bf_want.tsv` and `pso_manifest.tsv` are empty (initial Turnip spawn captured 74 pipeline keys, with 535 draws skipped during async PSO compilation); check `dual_want.tsv` in visor/HUD/combat and evaluate RAM/pool-join behavior across area transitions before adding `readiness.tsv`.

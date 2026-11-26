@@ -159,7 +159,9 @@ not edited (see table above).
 | `scripts/pack_android.py`, `docs/reference/packing.md`, `dm/games/0100F7E00C70E000/README.md` | marked `PEANUTS(upstream-candidate)` (2026-11-25, issue #495): `copy_time` (block), its calls in `copy_counted` and `pack_shaders`, the `errno` import; the reference entry and Hogwarts Legacy's "Found on this game" line | **yes** (summary 14) |
 | `docs/guides/pc-mac-packing.md` | marked (`<!-- PEANUTS begin/end -->` section: send the pack to the phone) | no (Peanuts-specific) |
 | `dm/games/0100EB100AB42000/` (new: `game.tsv`, `README.md`, the shader tables) + its row in `dm/games/README.md` | marked (`game.tsv`, the note, the row); tables allow-listed in `peanuts/upstream-unmarked.txt` | could be, once it plays: Banana Native has no profile for FINAL FANTASY XII THE ZODIAC AGE (plays on the Android test app on Turnip; the system driver shows the texture issues known from other games) |
-| `dm/games/010019A01E2F2000/` (new: `game.tsv`, `README.md`, the 8 shader tables) + its row in `dm/games/README.md` | marked (`game.tsv`, the note, the row); 8 generated shader tables allow-listed in `peanuts/upstream-unmarked.txt` | could be, once it plays: Banana Native has no profile for Metroid Prime 4: Beyond (provisional: offline-analyzed and split on a PC, not run on a device) |
+| `dm/games/010019A01E2F2000/` (new: `game.tsv`, `README.md`, the 8 shader tables) + its row in `dm/games/README.md` | marked (`game.tsv`, the note, the row); 8 generated shader tables allow-listed in `peanuts/upstream-unmarked.txt` | could be, once it plays cleanly: Banana Native has no profile for Metroid Prime 4: Beyond (provisional; first Turnip 3D boot at 60.2 fps, P0 fixes landed) |
+| `dm/gfx/nvn/hle_nvn.c` (`nvnTextureBuilderGetSwizzle`) | marked `PEANUTS(upstream-candidate)` (1 hunk) | **yes** — general NVN texture builder getter (Metroid Prime 4: Beyond reads swizzle back and feeds it into `SetSwizzle` on dynamic target resize) |
+| `dm/gfx/nvn/nvn_tex.c`, `dm/gfx/tex/nvn_deswizzle.{h,c}`, `dm/gfx/vk_android/vka_tex.c`, `dm/gfx/tests/t_tex_layout.c`, `dm/gfx/tex/tests/t_tex.c` (3D sparse 64 KiB tile layout + banded partial 3D sparse uploads) | marked `PEANUTS(upstream-candidate)` (17 hunks across 6 files) | **yes** — standard 64 KiB 3D sparse block shapes (`tileH=1, tileD=4` for BC1/BC6H) and Z-slab/Y-band partial 3D sparse uploads with `zero_3d()` |
 
 ## Generic host runtime-profile sites
 
@@ -3060,3 +3062,24 @@ Provisional Switch 1 profile for Metroid Prime 4: Beyond (base `1.0.0` / `v0` on
 | `dm/games/README.md` | 1 | alphabetical games table row for Metroid Prime 4: Beyond (`010019A01E2F2000`) | `<!-- PEANUTS: Peanuts-only profile, provisional -->` |
 
 Upstream candidate: yes for `dm/gfx/tools/shader_split.py` and `dm/tools/tests/test_retro_rfrm_mp4.py` (general Retro Studios RFRM/SNVN reader extensions, no shader-chain digest impact); profile itself once verified on device.
+
+### Metroid Prime 4: Beyond (`010019A01E2F2000`): `nvnTextureBuilderGetSwizzle`, 3D sparse tile layout, and banded 3D sparse uploads (2026-11-26)
+
+First live Android Turnip bring-up of Metroid Prime 4: Beyond (`v131072`, Adreno 840, Turnip Gen8 V39-patched) booted into 3D Volt Forge gameplay at 60.2 fps, exposing three general NVN/Vulkan bugs:
+
+1. **`nvnTextureBuilderGetSwizzle` unimplemented (`dm/gfx/nvn/hle_nvn.c`)**: `main+0x1eae50` reads the builder's swizzle back at `main+0x1eaf38` into `[tex+0xc8..0xcb]`, and dynamic target resizes (`main+0xa1dca8 -> main+0x1eb130`) feed those bytes into `nvnTextureBuilderSetSwizzle`. The stub left uninitialized stack bytes `(0, 0, -24, 11)` that masked to `(ZERO, ZERO, ZERO, G)`, which `vka_tex.c:3433` actively applied to `VkImageViewCreateInfo.components` (turning RGB black on resized targets and Samus's armor). Implemented `nvnTextureBuilderGetSwizzle` mirroring `nvnTextureGetSwizzle` (`identity` when `!set_swz`).
+2. **3D sparse 64 KiB tile layout (`dm/gfx/nvn/nvn_tex.c`)**: `nvn_tex_layout` / `tile_shape_h` only applied standard 64 KiB sparse tile heights to 2D (`dpl == 2`), leaving 3D (`dpl == 3`) at `tileH=0, tileD=4` (`256×32×16` BC1 / `128×32×16` BC6H). MP4's six `1664×448×1344` sparse 3D GI volumes (`main+0xda8154`, tile table hardcoded at `main+0x8a4030`, no `SetPackagedTextureLayout`) use standard 64 KiB 3D sparse tiles (`64×64×16` BC6H `0x50`, `128×64×16` BC1 `0x42`, `tileH=1, tileD=4`), so `tileH=0` scrambled brick coordinates and GOB deswizzle across 37–39 draws/frame and added 184 MiB of bogus BC1 width padding. Added `sparse_tile_3d()` and `tile_shape_hd()` for standard 64 KiB 3D sparse block shapes.
+3. **Banded partial 3D sparse uploads (`dm/gfx/tex/nvn_deswizzle.{h,c}`, `dm/gfx/vk_android/vka_tex.c`)**: `upload_sparse_parts` disabled banding for `NVN_TEXTURE_TARGET_3D`, staging all 3,344.5 MiB (`478–956 MiB` per volume, `1,004 MiB` scratch, 4.5 s freeze) when only `0.4 MiB` per volume was mapped (and re-staging whole volumes on incremental 64 KiB tile remaps). Added `nvn_deswizzle_3d_bands()`, `nvn_deswizzle_box()`, `zero_3d()` via `g_zbuf`, and `upload_sparse_3d_level()` performing hierarchical Z-slab / `(tz, ty)` Y-band partial uploads.
+
+| File | Hunks | Change | Marker |
+|---|---|---|---|
+| `dm/gfx/nvn/hle_nvn.c` | 1 | `nvnTextureBuilderGetSwizzle` returning `set_swz ? swz : identity (2,3,4,5)` | `// PEANUTS(upstream-candidate) begin`/`end` |
+| `dm/gfx/nvn/nvn_tex.c` | 8 | `sparse_tile_3d()`, `tile_shape_hd()` applied in `level_walk()`, `nvn_tex_layout()`, and `nvn_tex_sparse_tiles()` for standard 64 KiB 3D sparse shapes | `// PEANUTS(upstream-candidate)` |
+| `dm/gfx/tex/nvn_deswizzle.h` | 1 | declarations of `nvn_deswizzle_3d_bands()` and `nvn_deswizzle_box()` | `// PEANUTS(upstream-candidate) begin`/`end` |
+| `dm/gfx/tex/nvn_deswizzle.c` | 1 | `nvn_deswizzle_3d_bands()` (Z-slab & `(tz, ty)` Y-band offsets) and `nvn_deswizzle_box()` (tight `[y0,y1)×[z0,z1)` decode from band buffer) | `// PEANUTS(upstream-candidate) begin`/`end` |
+| `dm/gfx/vk_android/vka_tex.c` | 3 | `zero_3d()` via 2 MiB `g_zbuf`; `upload_sparse_3d_level()` wired into `upload_sparse_parts()` for hierarchical Z-slab / `(tz, ty)` Y-band partial 3D uploads | `// PEANUTS(upstream-candidate) begin`/`end` |
+| `dm/gfx/tests/t_tex_layout.c` | 2 | 3D sparse layout and `nvn_tex_sparse_tiles` unit checks (`1664×448×1344` BC1/BC6H, `64×64×8` under-a-tile) | `// PEANUTS(upstream-candidate)` |
+| `dm/gfx/tex/tests/t_tex.c` | 2 | 3D block-to-64-KiB-tile oracle (`T3D`) and 3D band/box isolation checks (`N3D`) | `// PEANUTS(upstream-candidate)` |
+| `dm/games/010019A01E2F2000/README.md` | 2 | record first live Turnip 60.2 fps Volt Forge bring-up, the three P0 fixes, and remaining open items | inside Peanuts-owned profile note |
+
+Tests: host C unit tests (`t_tex` 5,819/5,819, `t_tex_layout` 28/28, `t_sparse_layout` 17/17); NDK 28.2 arm64 cross-compile (`hle_nvn.c`, `nvn_tex.c`, `nvn_deswizzle.c`, `vka_tex.c`) exit 0 with 0 warnings on added/modified lines; no shader-chain file touched. Upstream candidate: yes for all 7 C/test files (general NVN/Vulkan correctness and sparse 3D upload fixes).
