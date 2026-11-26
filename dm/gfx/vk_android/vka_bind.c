@@ -138,8 +138,9 @@ int vka_walk(const vka_bstate *s, int st, const dmsh_vk_entry *e, const dmsh_vk_
 
 // PEANUTS begin: a table of handles read through the pool keeps its place in its sampler's record (vka_bind.h)
 void vka_tabpool_record(dmsh_vk_bind *x) {
-    x->step = (uint16_t)(x->reg + 1); x->bytes = (uint32_t)x->off | (uint32_t)x->count << 16;
-    x->kind = x->skind; x->reg = x->sreg; x->off = x->soff == 0xFFFF ? 0 : x->soff; x->skind = 0; x->count = 1;
+    int su = x->skind == DMSH_VK_KIND_SAMP_UBO;   // PEANUTS(upstream-candidate): SAMP_UBO pulls both texture and sampler IDs from Set 1; skip CPU premake over mixed record floats
+    x->step = su ? 0 : (uint16_t)(x->reg + 1); x->bytes = (uint32_t)x->off | (uint32_t)x->count << 16;
+    x->kind = su ? DMSH_VK_KIND_SAMP_ID : x->skind; x->reg = su ? 0 : x->sreg; x->off = su || x->soff == 0xFFFF ? 0 : x->soff; x->skind = 0; x->count = 1;
     x->desc = 0 /* VK_DESCRIPTOR_TYPE_SAMPLER */; x->flags |= VKA_BF_TABPOOL;
 }
 int vka_tabpool_ids(const vka_bstate *s, int st, const dmsh_vk_entry *e, const dmsh_vk_bind *bs, vka_read_fn rd, void *ctx, int *ids, int max, uint8_t *dim) {

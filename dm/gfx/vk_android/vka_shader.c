@@ -409,7 +409,7 @@ static void prep_words(const dmsh_vk_entry *e, uint64_t key, uint32_t **w, size_
     }
     if (e->flags & DMSH_VK_F_SUBGROUP) single_lane(key, e->stage, w, nb);
     if (e->flags & DMSH_VK_F_SUBGROUP) quad_shfl(key, e->stage, w, nb);   // PEANUTS: quad shuffles keep their helper lanes
-    gs_fill(key, e->stage, w, nb);
+    if (!vka_tf_is_variant(key)) gs_fill(key, e->stage, w, nb);   // PEANUTS(upstream-candidate): never inject a degenerate primitive into a TF capture GS
     vka_tf_prep(key, w, nb);   // PEANUTS: a transform feedback capture variant's words get their capture (vka_tf.c; a key of no variant, every library key among them: untouched)
 }
 // PEANUTS begin: tables of texture handles read through the texture pool (vka_spv_table_pool has the why: the translator's 32-element arrays over Hogwarts Legacy's
@@ -425,9 +425,11 @@ static int tabpool_plan(const vka_shlib *L, const dmsh_vk_entry *e, vka_tabpool 
     const dmsh_vk_bind *b = vka_shlib_binds(L, e); int n = 0;
     for (unsigned i = 0; i < e->bind_count && n < 16; i++) {   // (vka_spv_table_pool takes 16)
         if (b[i].kind != DMSH_VK_KIND_TEX_UBO || b[i].count < 2 || b[i].set != DMSH_VK_SET_DRAW || b[i].desc != VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER || (b[i].flags & DMSH_VK_BF_NOSLOT) || b[i].reg < 0) continue;
-        if (b[i].skind != DMSH_VK_KIND_SAMP && b[i].skind != DMSH_VK_KIND_SAMP_TEX && b[i].skind != DMSH_VK_KIND_SAMP_ID) continue;   // (SAMP_UBO: a sampler per element, from the same handle)
-        if (b[i].step && b[i].step != 8) continue;   // PEANUTS: an array read by record (step, Tomodachi Life #182) stays an array: vka_spv_table_pool reads entry k at off + 8 k
-        for (unsigned j = 0; j < e->bind_count; j++) if (b[j].kind == DMSH_VK_KIND_CBUF && b[j].set == DMSH_VK_SET_DRAW && b[j].reg == b[i].reg) { t[n] = (vka_tabpool){b[i].binding, b[j].binding, b[i].off}; rec[n++] = i; break; }
+        // PEANUTS(upstream-candidate): also allow SAMP_UBO combined handles (same reg/off, non-raw) and any 4-byte-aligned record stride
+        int su = b[i].skind == DMSH_VK_KIND_SAMP_UBO && !(b[i].flags & DMSH_VK_BF_SAMP_RAW) && b[i].sreg == b[i].reg && b[i].soff == b[i].off;
+        if (!su && b[i].skind != DMSH_VK_KIND_SAMP && b[i].skind != DMSH_VK_KIND_SAMP_TEX && b[i].skind != DMSH_VK_KIND_SAMP_ID) continue;
+        if (b[i].step && ((b[i].step & 3) || b[i].step < 4)) continue;
+        for (unsigned j = 0; j < e->bind_count; j++) if (b[j].kind == DMSH_VK_KIND_CBUF && b[j].set == DMSH_VK_SET_DRAW && b[j].reg == b[i].reg) { t[n] = (vka_tabpool){b[i].binding, b[j].binding, b[i].off, b[i].step, (uint8_t)su}; rec[n++] = i; break; }
     }
     return n;
 }
@@ -441,12 +443,12 @@ static const tp_ent *tabpool_of(const vka_shlib *L, const dmsh_vk_entry *e) {
     tp_ent n = {.e = e}; unsigned rec[16]; n.nt = tabpool_plan(L, e, n.t, rec);
     if (!n.nt) return NULL;   // (not remembered: the plan is a walk of its records)
     vka_tex_bindless_ready();   // PEANUTS: the pool set first (a prewarm's or preparing step's module may be read before the first frame made it)
-    uint32_t slots = vka_bindless_tex_slots(); int sites = 0, ok = slots && vka_tex_pfb_flags(); char err[200] = "";
-    if (!slots) return NULL;   // PEANUTS: no pool set (yet): not remembered as left as built, so a later read plans it again
+    uint32_t slots = vka_bindless_tex_slots(), sslots = vka_bindless_samp_slots(); int sites = 0, ok = slots && sslots && vka_tex_pfb_flags(); char err[200] = "";   // PEANUTS(upstream-candidate): sslots for SAMP_UBO
+    if (!slots || !sslots) return NULL;   // PEANUTS: no pool set (yet): not remembered as left as built, so a later read plans it again
     for (int v = 0; ok && v <= DMSH_VK_MOD_SHUFFLE_LDS; v++) {
         const dmsh_vk_module *m = vka_shlib_module(L, e, v); if (!m) continue;
         size_t nb = 0, on = 0; int s = 0; char e2[96]; uint32_t *w = vka_shlib_spirv(L, m, &nb, e2, sizeof e2);
-        uint32_t *o = w ? vka_spv_table_pool(w, nb / 4, n.t, n.nt, DMSH_VK_SET_POOL, DMSH_VK_POOL_TEX_BINDING, slots - 1, &on, &s, err, sizeof err) : NULL;
+        uint32_t *o = w ? vka_spv_table_pool(w, nb / 4, n.t, n.nt, DMSH_VK_SET_POOL, DMSH_VK_POOL_TEX_BINDING, slots - 1, DMSH_VK_POOL_SAMP_BINDING, sslots - 1, &on, &s, err, sizeof err) : NULL;   // PEANUTS(upstream-candidate)
         free(w); free(o); sites += s;
         if (err[0]) ok = 0;
     }
@@ -479,7 +481,7 @@ static const tp_ent *tabpool_of(const vka_shlib *L, const dmsh_vk_entry *e) {
 static uint32_t *lib_words(const vka_shlib *L, const dmsh_vk_entry *e, const dmsh_vk_module *m, size_t *nb, char *err, size_t errn) {
     uint32_t *w = vka_shlib_spirv(L, m, nb, err, errn);
     const tp_ent *tp = w ? tabpool_of(L, e) : NULL;   // PEANUTS: its arrays over tables of handles read through the pool (above)
-    if (tp) { size_t on = 0; int s = 0; char e2[200]; uint32_t *o = vka_spv_table_pool(w, *nb / 4, tp->t, tp->nt, DMSH_VK_SET_POOL, DMSH_VK_POOL_TEX_BINDING, vka_bindless_tex_slots() - 1, &on, &s, e2, sizeof e2);
+    if (tp) { size_t on = 0; int s = 0; char e2[200]; uint32_t *o = vka_spv_table_pool(w, *nb / 4, tp->t, tp->nt, DMSH_VK_SET_POOL, DMSH_VK_POOL_TEX_BINDING, vka_bindless_tex_slots() - 1, DMSH_VK_POOL_SAMP_BINDING, vka_bindless_samp_slots() - 1, &on, &s, e2, sizeof e2);   // PEANUTS(upstream-candidate)
               if (o) { free(w); w = o; *nb = on * 4; } }
     if (w && V.memu && e && e->stage == DMSH_VK_STAGE_FS && (e->flags & DMSH_VK_F_MESH_PRIM)) {
         size_t on = 0; char e2[160]; uint32_t *o = vka_memu_fs_flat(w, *nb / 4, &on, e2, sizeof e2);

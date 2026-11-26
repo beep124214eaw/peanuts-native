@@ -26,4 +26,5 @@ void vka_tf_end(VkCommandBuffer cb);     // after the draw call
 void vka_tf_flush(VkCommandBuffer cb);   // vka_rp_end, outside the pass: what the pass's draws captured is copied into the game's buffers
 void vka_tf_state(const p_tf_state *s, VkCommandBuffer cb);   // vka_exec.c at OP_TF_STATE (the replayed one, not a look-ahead)
 void vka_tf_prep(uint64_t key, uint32_t **w, size_t *nb);     // vka_shader.c prep_words: a capture variant's words made to capture
+int vka_tf_is_variant(uint64_t key);                          // PEANUTS(upstream-candidate): 1 = key is a TF capture variant (skip gs_fill)
 #endif

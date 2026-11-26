@@ -31,7 +31,8 @@ int vka_tf_layout_read(const uint8_t *c, size_t n, vka_tf_layout *out) {
 }
 
 enum { Op_ConstantNull = 46, Op_EntryPoint = 15, Op_Capability = 17, Op_TypeFloat = 22, Op_TypeVector = 23, Op_TypePointer = 32, Op_Function = 54, Op_FunctionEnd = 56, Op_Variable = 59,
-       Op_Load = 61, Op_Store = 62, Op_Decorate = 71, Op_MemberDecorate = 72, Op_VectorShuffle = 79, Op_CompositeExtract = 81, Op_Return = 253,
+       Op_Load = 61, Op_Store = 62, Op_Decorate = 71, Op_MemberDecorate = 72, Op_VectorShuffle = 79, Op_CompositeExtract = 81,
+       Op_EmitVertex = 218, Op_EmitStreamVertex = 220, Op_Return = 253,   // PEANUTS(upstream-candidate): Geometry shader XFB emit points
        Dec_Location = 30, Dec_Offset = 35, Dec_XfbBuffer = 36, Dec_XfbStride = 37, SC_Output = 3 };
 #define FAIL(...) do { snprintf(err, errn, __VA_ARGS__); free(loc); free(o); return NULL; } while (0)
 #define INS(op, n) (((uint32_t)(n) << 16) | (uint32_t)(op))
@@ -39,7 +40,7 @@ uint32_t *vka_spv_xfb(const uint32_t *w, size_t nw, const vka_tf_layout *L, uint
     uint8_t *loc = NULL; uint32_t *o = NULL;   // loc[id]: 1 + the Location an id is decorated with; bit 7: a pointer to an Output float vec4
     if (errn) err[0] = 0;
     if (nw < 5 || w[0] != 0x07230203) FAIL("not a SPIR-V module");
-    uint32_t bound = w[3], main_id = 0, tfloat = 0, tvec[5] = {0}, src[32] = {0}, used = 0, nret = 0, nout = 0;
+    uint32_t bound = w[3], main_id = 0, tfloat = 0, tvec[5] = {0}, src[32] = {0}, used = 0, nsites = 0, nout = 0; int is_gs = 0;   // PEANUTS(upstream-candidate): Vertex (0) or Geometry (3)
     size_t ep = 0, types = 0, funcs = 0;
     if (bound < 1 || bound > (1u << 22)) FAIL("id bound %u", bound);
     if (!(loc = calloc(bound, 1))) FAIL("no memory");
@@ -50,7 +51,7 @@ uint32_t *vka_spv_xfb(const uint32_t *w, size_t nw, const vka_tf_layout *L, uint
         if (!types && !funcs && op >= 19 && op <= 39) types = i;   // the first type: annotations end here
         switch (op) {
         case Op_Capability: if (n >= 2 && w[i + 1] == 53) FAIL("the module already has the TransformFeedback capability"); break;
-        case Op_EntryPoint: if (n >= 4 && w[i + 1] == 0 && !ep) { ep = i; main_id = w[i + 2]; } break;   // execution model Vertex
+        case Op_EntryPoint: if (n >= 4 && (w[i + 1] == 0 || w[i + 1] == 3) && !ep) { ep = i; main_id = w[i + 2]; is_gs = w[i + 1] == 3; } break;   // PEANUTS(upstream-candidate): Vertex or Geometry
         case Op_Decorate: if (n >= 4 && w[i + 2] == Dec_Location && w[i + 1] < bound && w[i + 3] < 32) loc[w[i + 1]] = (uint8_t)(w[i + 3] + 1); break;
         case Op_MemberDecorate: if (n >= 5 && w[i + 3] == Dec_Location) FAIL("an interface block with member locations"); break;
         case Op_TypeFloat: if (n >= 3 && w[i + 2] == 32) tfloat = w[i + 1]; break;
@@ -64,13 +65,14 @@ uint32_t *vka_spv_xfb(const uint32_t *w, size_t nw, const vka_tf_layout *L, uint
             break;
         case Op_Function: if (!funcs) funcs = i; in_main = n >= 5 && w[i + 2] == main_id; break;
         case Op_FunctionEnd: in_main = 0; break;
-        case Op_Return: if (in_main) nret++; break;
+        case Op_Return: if (!is_gs && in_main) nsites++; break;
+        case Op_EmitVertex: case Op_EmitStreamVertex: if (is_gs) nsites++; break;   // PEANUTS(upstream-candidate)
         default: break;
         }
         i += n;
     }
-    if (!ep || !main_id) FAIL("no vertex entry point");
-    if (!types || !funcs || types > funcs || ep > types || !nret) FAIL("a module layout this does not know");
+    if (!ep || !main_id) FAIL("no vertex or geometry entry point");   // PEANUTS(upstream-candidate)
+    if (!types || !funcs || types > funcs || ep > types || !nsites) FAIL("a module layout this does not know");
     for (int b = 0; b < 4; b++) nout += L->stride[b] ? L->n[b] : 0;
     if (!nout || nout > 4 * VKA_TF_OUTS) FAIL("nothing to capture");
     for (int b = 0; b < 4; b++) for (unsigned k = 0; L->stride[b] && k < L->n[b]; k++) {
@@ -78,8 +80,8 @@ uint32_t *vka_spv_xfb(const uint32_t *w, size_t nw, const vka_tf_layout *L, uint
         if (l >= 32 || c < 1 || c > 4) FAIL("a captured output of location %u, %u components", l, c);
         if ((used >> l & 1) && !src[l]) FAIL("the output at location %u is not a float vec4", l);
     }
-    // Every new id, then the words: the capability, the entry point with the new variables in its interface and the Xfb execution mode after it, the new decorations
-    // where the annotations end, the new types and variables before the first function, the stores before each return of the entry point
+    // PEANUTS(upstream-candidate): Every new id, then the words: the capability, the entry point with the new variables in its interface and the Xfb execution mode after it, the new decorations
+    // where the annotations end, the new types and variables before the first function, the stores before each return (VS) or EmitVertex (GS)
     struct { uint32_t var, type, null, l, n, src, buf, off; } v[4 * VKA_TF_OUTS];
     uint32_t id = bound, mk_float = 0, mk_vec[5] = {0}, ptr[5] = {0}, nv = 0;
     if (!tfloat) { tfloat = id++; mk_float = 1; }
@@ -95,7 +97,7 @@ uint32_t *vka_spv_xfb(const uint32_t *w, size_t nw, const vka_tf_layout *L, uint
         if (!src[l]) v[nv].null = id++;
         nv++; off += 4 * c;
     }
-    size_t cap = nw + 64 + (size_t)nv * (1 + 16 + 12 + (size_t)nret * 16), on = 0;
+    size_t cap = nw + 64 + (size_t)nv * (1 + 16 + 12 + (size_t)nsites * 16), on = 0;   // PEANUTS(upstream-candidate)
     if (!(o = malloc(cap * 4))) FAIL("no memory");
     memcpy(o, w, 5 * 4); on = 5;
     o[on++] = INS(Op_Capability, 2); o[on++] = 53;
@@ -122,7 +124,7 @@ uint32_t *vka_spv_xfb(const uint32_t *w, size_t nw, const vka_tf_layout *L, uint
         uint32_t op = w[i] & 0xffff, n = w[i] >> 16;
         if (op == Op_Function) in_main = n >= 5 && w[i + 2] == main_id;
         else if (op == Op_FunctionEnd) in_main = 0;
-        else if (op == Op_Return && in_main) for (uint32_t k = 0; k < nv; k++) {
+        else if ((!is_gs && op == Op_Return && in_main) || (is_gs && (op == Op_EmitVertex || op == Op_EmitStreamVertex))) for (uint32_t k = 0; k < nv; k++) {   // PEANUTS(upstream-candidate)
             uint32_t val = v[k].null;
             if (v[k].src) {
                 uint32_t t = id++; o[on++] = INS(Op_Load, 4); o[on++] = tvec[4]; o[on++] = t; o[on++] = v[k].src; val = t;

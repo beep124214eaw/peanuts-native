@@ -1460,22 +1460,23 @@ fail:
 // Expected of the module: each use of the array is OpAccessChain with one index then OpLoad of the element (the index through GLSL.std.450 UMin with a constant, the
 // translator's clamp, which is dropped). Returns the rewritten module (malloc'd, *out_nw words, *sites the loads rewritten); NULL with err empty when it reads none of the
 // arrays, NULL with the reason in err when it cannot be rewritten (the caller then leaves the module and its binding records as built)
-enum { TP_Capability = 17, TP_Extension = 10, TP_ExtInstImport = 11, TP_TypeSampler = 26, TP_TypeArray = 28, TP_IAdd = 128, TP_UMin = 38,
+// PEANUTS(upstream-candidate): extended with arbitrary 4-byte-aligned record stride (step) and per-entry SAMP_UBO sampler lookup via Set 1 samp_binding
+enum { TP_Capability = 17, TP_Extension = 10, TP_ExtInstImport = 11, TP_TypeSampler = 26, TP_TypeArray = 28, TP_IAdd = 128, TP_IMul = 132, TP_UMin = 38,
        TP_CapShaderNonUniform = 5301, TP_CapRuntimeDescriptorArray = 5302, TP_CapSampledImageArrayNonUniform = 5307, TP_DecNonUniform = 5300, TP_SCUniformConstant = 0, TP_MAX = 16 };   // TP_MAX: tables a module may have (Hogwarts Legacy: up to 15 arrays over one table, one per sampler)
 #define TP_OP(n, op) ((uint32_t)(n) << 16 | (uint32_t)(op))
-uint32_t *vka_spv_table_pool(const uint32_t *w, size_t nw, const vka_tabpool *t, int nt, uint32_t pool_set, uint32_t pool_binding, uint32_t max_id, size_t *out_nw, int *sites, char *err, size_t errn) {
+uint32_t *vka_spv_table_pool(const uint32_t *w, size_t nw, const vka_tabpool *t, int nt, uint32_t pool_set, uint32_t pool_binding, uint32_t max_id, uint32_t samp_binding, uint32_t max_samp_id, size_t *out_nw, int *sites, char *err, size_t errn) {
     vec_t o = {0}; *sites = 0; err[0] = 0;
 #define FAIL(...) do { snprintf(err, errn, __VA_ARGS__); goto fail; } while (0)
-    uint32_t *dset = NULL, *dbind = NULL, *a1 = NULL, *a2 = NULL, *rty = NULL, *cval = NULL; uint16_t *dop = NULL; uint8_t *role = NULL, *nu = NULL;   // nu: ids the module already decorates NonUniform (PEANUTS); role: 1 + j an array's variable, TP_MAX + 1 + j a chain into it, 2 TP_MAX + 1 + j its loaded element
+    uint32_t *dset = NULL, *dbind = NULL, *a1 = NULL, *a2 = NULL, *rty = NULL, *cval = NULL, *ac_sp = NULL; uint16_t *dop = NULL; uint8_t *role = NULL, *nu = NULL;   // nu: ids the module already decorates NonUniform (PEANUTS); role: 1 + j an array's variable, TP_MAX + 1 + j a chain into it, 2 TP_MAX + 1 + j its loaded element
     if (nw < 5 || w[0] != 0x07230203) { snprintf(err, errn, "not SPIR-V"); return NULL; }
     if (nt <= 0) return NULL;
     if (nt > TP_MAX) nt = TP_MAX;
     uint32_t bound = w[3];
-    dset = malloc(bound * 4); dbind = malloc(bound * 4); a1 = calloc(bound, 4); a2 = calloc(bound, 4); rty = calloc(bound, 4); cval = calloc(bound, 4); dop = calloc(bound, 2); role = calloc(bound, 1); nu = calloc(bound, 1);
-    if (!dset || !dbind || !a1 || !a2 || !rty || !cval || !dop || !role || !nu) FAIL("out of memory");
+    dset = malloc(bound * 4); dbind = malloc(bound * 4); a1 = calloc(bound, 4); a2 = calloc(bound, 4); rty = calloc(bound, 4); cval = calloc(bound, 4); ac_sp = calloc(bound, 4); dop = calloc(bound, 2); role = calloc(bound, 1); nu = calloc(bound, 1);   // PEANUTS(upstream-candidate): ac_sp
+    if (!dset || !dbind || !a1 || !a2 || !rty || !cval || !ac_sp || !dop || !role || !nu) FAIL("out of memory");
     memset(dset, 0xff, bound * 4); memset(dbind, 0xff, bound * 4);
     uint32_t glsl = 0, t_u32 = 0, t_f32 = 0, t_samp = 0, tvar[TP_MAX] = {0}, uvar[TP_MAX] = {0}, timg[TP_MAX] = {0}, tsi[TP_MAX] = {0}, kmax[TP_MAX] = {0};
-    int cap_nu = 0, cap_si = 0, cap_rt = 0, has_ext = 0, nload = 0, found = 0;
+    int cap_nu = 0, cap_si = 0, cap_rt = 0, has_ext = 0, nload = 0, found = 0; uint32_t nac_su = 0, nload_su = 0;
     size_t first_fn = nw, first_annot = nw, caps_end = 0, exts_end = 0;
     for (size_t i = 5; i < nw;) {
         uint32_t op = w[i] & 0xffff, len = w[i] >> 16; const uint32_t *in = w + i;
@@ -1509,34 +1510,48 @@ uint32_t *vka_spv_table_pool(const uint32_t *w, size_t nw, const vka_tabpool *t,
                         uint32_t st = in[1] < bound && dop[in[1]] == OpTypePointer && a2[in[1]] == SCUniform ? a1[in[1]] : 0, ar = st && st < bound && dop[st] == OpTypeStruct ? a1[st] : 0;
                         uint32_t v = ar && ar < bound && dop[ar] == TP_TypeArray ? a1[ar] : 0, n = v ? a2[ar] : 0;
                         if (!v || v >= bound || dop[v] != OpTypeVector || a2[v] != 4 || a1[v] >= bound || dop[a1[v]] != OpTypeFloat || n >= bound || dop[n] != OpConstant) FAIL("binding %u is no uniform block of a vec4 array", t[j].ubo_binding);
-                        if ((t[j].off & 7) || (uint64_t)cval[n] * 16 < (uint64_t)t[j].off + 8) FAIL("a table at byte %u of a block of %u vec4", t[j].off, cval[n]);
-                        uvar[j] = in[2]; kmax[j] = (uint32_t)(((uint64_t)cval[n] * 16 - t[j].off) / 8 - 1);
+                        uint32_t step = t[j].step ? t[j].step : 8u;   // PEANUTS(upstream-candidate): arbitrary 4-byte-aligned stride
+                        if ((t[j].off & 3) || (step & 3) || step < 4 || (uint64_t)cval[n] * 16 < (uint64_t)t[j].off + 4) FAIL("a table at byte %u (step %u) of a block of %u vec4", t[j].off, step, cval[n]);
+                        uvar[j] = in[2]; kmax[j] = (uint32_t)(((uint64_t)cval[n] * 16 - t[j].off - 4) / step);
                     }
                 }
             }
-        } else if (op == OpAccessChain && len == 5 && in[3] < bound && role[in[3]] >= 1 && role[in[3]] <= TP_MAX && in[2] < bound) role[in[2]] = (uint8_t)(TP_MAX + role[in[3]]);
-        else if (op == OpLoad && len == 4 && in[3] < bound && role[in[3]] > TP_MAX && role[in[3]] <= 2 * TP_MAX && in[2] < bound) { role[in[2]] = (uint8_t)(TP_MAX + role[in[3]]); nload++; }
-        else {   // any other use of an array or of a chain into one (words 1 and 2 of an instruction with a result are its type and its own id)
+        } else if (op == OpAccessChain && len == 5 && in[3] < bound && role[in[3]] >= 1 && role[in[3]] <= TP_MAX && in[2] < bound) {
+            role[in[2]] = (uint8_t)(TP_MAX + role[in[3]]);
+            if (t[role[in[3]] - 1].samp_ubo) nac_su++;   // PEANUTS(upstream-candidate)
+        } else if (op == OpLoad && len == 4 && in[3] < bound && role[in[3]] > TP_MAX && role[in[3]] <= 2 * TP_MAX && in[2] < bound) {
+            role[in[2]] = (uint8_t)(TP_MAX + role[in[3]]); nload++;
+            if (t[role[in[3]] - TP_MAX - 1].samp_ubo) nload_su++;   // PEANUTS(upstream-candidate)
+        } else {   // any other use of an array or of a chain into one (words 1 and 2 of an instruction with a result are its type and its own id)
             for (uint32_t k = no_result(op) ? 1 : 3; k < len; k++) if (!pf_lit(op, k) && in[k] < bound && role[in[k]] && role[in[k]] <= 2 * TP_MAX)
                 FAIL("the array at binding %u is used by opcode %u", t[(role[in[k]] - 1) % TP_MAX].binding, op);
         }
         i += len;
     }
     if (!found || !nload) goto none;   // not declared, or declared and never read: left as it is
-    for (int j = 0; j < nt; j++) if (tvar[j] && !uvar[j]) FAIL("no uniform block at binding %u for the table of binding %u", t[j].ubo_binding, t[j].binding);
+    int any_su = 0;   // PEANUTS(upstream-candidate): any matched table pulls per-entry samplers from Set 1 samp_binding
+    for (int j = 0; j < nt; j++) {
+        if (tvar[j] && !uvar[j]) FAIL("no uniform block at binding %u for the table of binding %u", t[j].ubo_binding, t[j].binding);
+        if (tvar[j] && t[j].samp_ubo) any_su = 1;
+    }
+    if (any_su && !max_samp_id) FAIL("no sampler pool");
     if (!glsl || !t_u32 || !t_f32 || first_annot == nw || first_fn == nw) FAIL("no GLSL.std.450, 32-bit types, decorations or function");
-    uint32_t nb = bound, mk_samp = 0, p_samp, p_f32, pool[TP_MAX] = {0}, rarr[TP_MAX] = {0}, prarr[TP_MAX] = {0}, pimg[TP_MAX] = {0}, koff[TP_MAX] = {0}, kkmax[TP_MAX] = {0};
+    uint32_t nb = bound, mk_samp = 0, p_samp, p_f32, pool[TP_MAX] = {0}, rarr[TP_MAX] = {0}, prarr[TP_MAX] = {0}, pimg[TP_MAX] = {0}, koff[TP_MAX] = {0}, kkmax[TP_MAX] = {0}, kstep[TP_MAX] = {0};
+    uint32_t srarr = 0, psrarr = 0, spool = 0, k20 = 0, kmaxsid = 0, sp0 = 0, sm0 = 0;
     if (!t_samp) t_samp = mk_samp = nb++;
     p_samp = nb++; p_f32 = nb++;
+    if (any_su) { srarr = nb++; psrarr = nb++; spool = nb++; k20 = nb++; kmaxsid = nb++; }
     for (int j = 0; j < nt; j++) {
         if (!tvar[j]) continue;
         for (int q = 0; q < j; q++) if (tvar[q] && timg[q] == timg[j]) { pool[j] = pool[q]; pimg[j] = pimg[q]; }
         if (!pool[j]) { rarr[j] = nb++; prarr[j] = nb++; pool[j] = nb++; pimg[j] = nb++; }
         kkmax[j] = nb++; if (t[j].off) koff[j] = nb++;
+        if (t[j].step && t[j].step != 8) kstep[j] = nb++;   // PEANUTS(upstream-candidate): word stride constant
     }
     uint32_t k0 = nb, kid, kmaxid, im0; nb += 4; kid = nb++; kmaxid = nb++; im0 = nb; nb += (uint32_t)nload;
+    if (any_su) { sp0 = nb; nb += nac_su; sm0 = nb; nb += nload_su; }
     const uint32_t k1 = k0 + 1, k2 = k0 + 2, k3 = k0 + 3;
-    int li = 0;
+    int li = 0; uint32_t aci = 0, sli = 0;
 #define EMIT(...) do { const uint32_t x_[] = {__VA_ARGS__}; if (!put_n(&o, x_, sizeof x_ / 4)) goto oom; } while (0)
     if (!put_n(&o, w, 5)) goto oom;
     for (size_t i = 5; i < nw;) {
@@ -1546,6 +1561,11 @@ uint32_t *vka_spv_table_pool(const uint32_t *w, size_t nw, const vka_tabpool *t,
         if (i == exts_end && !has_ext && w[1] < 0x10500) { uint32_t x[8] = {TP_OP(8, TP_Extension)}; memcpy(x + 1, "SPV_EXT_descriptor_indexing", 28); if (!put_n(&o, x, 8)) goto oom; }
         if (i == first_annot) {
             for (int j = 0; j < nt; j++) if (rarr[j]) EMIT(TP_OP(4, OpDecorate), pool[j], DecDescriptorSet, pool_set, TP_OP(4, OpDecorate), pool[j], DecBinding, pool_binding);
+            if (any_su) {   // PEANUTS(upstream-candidate): Set 1 sampler pool binding and NonUniform on both chain and loaded sampler (VUID-RuntimeSpirv-NonUniform-06274)
+                EMIT(TP_OP(4, OpDecorate), spool, DecDescriptorSet, pool_set, TP_OP(4, OpDecorate), spool, DecBinding, samp_binding);
+                for (uint32_t q = 0; q < nac_su; q++) EMIT(TP_OP(3, OpDecorate), sp0 + q, TP_DecNonUniform);
+                for (uint32_t q = 0; q < nload_su; q++) EMIT(TP_OP(3, OpDecorate), sm0 + q, TP_DecNonUniform);
+            }
             for (int q = 0; q < nload; q++) EMIT(TP_OP(3, OpDecorate), im0 + (uint32_t)q, TP_DecNonUniform);
             // PEANUTS: and the pool element's pointer (a chain's id, kept) and the sampled image (a load's id, now the OpSampledImage), the operands that reach the
             // pool at a non-uniform index (VUID-RuntimeSpirv-NonUniform-06274)
@@ -1556,6 +1576,11 @@ uint32_t *vka_spv_table_pool(const uint32_t *w, size_t nw, const vka_tabpool *t,
             EMIT(TP_OP(4, OpTypePointer), p_samp, TP_SCUniformConstant, t_samp, TP_OP(4, OpTypePointer), p_f32, SCUniform, t_f32);
             for (uint32_t q = 0; q < 4; q++) EMIT(TP_OP(4, OpConstant), t_u32, k0 + q, q);
             EMIT(TP_OP(4, OpConstant), t_u32, kid, 0xfffff, TP_OP(4, OpConstant), t_u32, kmaxid, max_id);
+            if (any_su) {   // PEANUTS(upstream-candidate): Set 1 sampler runtime array and shift/clamp constants
+                EMIT(TP_OP(4, OpConstant), t_u32, k20, 20, TP_OP(4, OpConstant), t_u32, kmaxsid, max_samp_id);
+                EMIT(TP_OP(3, OpTypeRuntimeArray), srarr, t_samp, TP_OP(4, OpTypePointer), psrarr, TP_SCUniformConstant, srarr,
+                     TP_OP(4, OpVariable), psrarr, spool, TP_SCUniformConstant);
+            }
             for (int j = 0; j < nt; j++) {
                 if (!tvar[j]) continue;
                 EMIT(TP_OP(4, OpVariable), p_samp, tvar[j], TP_SCUniformConstant);
@@ -1563,14 +1588,16 @@ uint32_t *vka_spv_table_pool(const uint32_t *w, size_t nw, const vka_tabpool *t,
                                   TP_OP(4, OpVariable), prarr[j], pool[j], TP_SCUniformConstant, TP_OP(4, OpTypePointer), pimg[j], TP_SCUniformConstant, timg[j]);
                 EMIT(TP_OP(4, OpConstant), t_u32, kkmax[j], kmax[j]);
                 if (koff[j]) EMIT(TP_OP(4, OpConstant), t_u32, koff[j], t[j].off / 4);
+                if (kstep[j]) EMIT(TP_OP(4, OpConstant), t_u32, kstep[j], t[j].step / 4);   // PEANUTS(upstream-candidate)
             }
         }
         if (i < first_fn) {
             if (op == OpVariable && len >= 4 && in[2] < bound && role[in[2]] >= 1 && role[in[2]] <= TP_MAX) { i += len; continue; }   // declared again above, as a sampler
             if (op == OpEntryPoint && w[1] >= 0x10400) {   // (1.4 on: the interface lists every global)
-                uint32_t np = 0; for (int j = 0; j < nt; j++) np += rarr[j] != 0;
+                uint32_t np = any_su ? 1 : 0; for (int j = 0; j < nt; j++) np += rarr[j] != 0;   // PEANUTS(upstream-candidate)
                 if (!put(&o, TP_OP(len + np, OpEntryPoint)) || !put_n(&o, in + 1, len - 1)) goto oom;
                 for (int j = 0; j < nt; j++) if (rarr[j] && !put(&o, pool[j])) goto oom;
+                if (any_su && !put(&o, spool)) goto oom;
                 i += len; continue;
             }
         } else {
@@ -1589,17 +1616,35 @@ uint32_t *vka_spv_table_pool(const uint32_t *w, size_t nw, const vka_tabpool *t,
                 uint32_t ku = k, kc = nb++, wd = nb++, vi = nb++, ci = nb++, hp = nb++, hf = nb++, hu = nb++, id = nb++, idc = nb++;
                 if (rty[k] != t_u32) { ku = nb++; EMIT(TP_OP(4, OpBitcast), t_u32, ku, k); }
                 EMIT(TP_OP(7, OpExtInst), t_u32, kc, glsl, TP_UMin, ku, kkmax[j]);
-                if (koff[j]) { uint32_t w0 = nb++; EMIT(TP_OP(5, PF_ShiftLeftLogical), t_u32, w0, kc, k1, TP_OP(5, TP_IAdd), t_u32, wd, w0, koff[j]); }
-                else EMIT(TP_OP(5, PF_ShiftLeftLogical), t_u32, wd, kc, k1);
+                if (kstep[j]) {   // PEANUTS(upstream-candidate): general 4-byte-aligned record stride
+                    if (koff[j]) { uint32_t w0 = nb++; EMIT(TP_OP(5, TP_IMul), t_u32, w0, kc, kstep[j], TP_OP(5, TP_IAdd), t_u32, wd, w0, koff[j]); }
+                    else EMIT(TP_OP(5, TP_IMul), t_u32, wd, kc, kstep[j]);
+                } else {
+                    if (koff[j]) { uint32_t w0 = nb++; EMIT(TP_OP(5, PF_ShiftLeftLogical), t_u32, w0, kc, k1, TP_OP(5, TP_IAdd), t_u32, wd, w0, koff[j]); }
+                    else EMIT(TP_OP(5, PF_ShiftLeftLogical), t_u32, wd, kc, k1);
+                }
                 EMIT(TP_OP(5, PF_ShiftRightLogical), t_u32, vi, wd, k2, TP_OP(5, PF_BitwiseAnd), t_u32, ci, wd, k3);
                 EMIT(TP_OP(7, OpAccessChain), p_f32, hp, uvar[j], k0, vi, ci, TP_OP(4, OpLoad), t_f32, hf, hp, TP_OP(4, OpBitcast), t_u32, hu, hf);
                 EMIT(TP_OP(5, PF_BitwiseAnd), t_u32, id, hu, kid, TP_OP(7, OpExtInst), t_u32, idc, glsl, TP_UMin, id, kmaxid);
                 EMIT(TP_OP(5, OpAccessChain), pimg[j], in[2], pool[j], idc);
+                if (t[j].samp_ubo) {   // PEANUTS(upstream-candidate): sampler ID from high 12 bits of the combined handle -> Set 1 sampler pool
+                    uint32_t sid = nb++, sidc = nb++, sp = sp0 + aci++;
+                    EMIT(TP_OP(5, PF_ShiftRightLogical), t_u32, sid, hu, k20, TP_OP(7, OpExtInst), t_u32, sidc, glsl, TP_UMin, sid, kmaxsid,
+                         TP_OP(5, OpAccessChain), p_samp, sp, spool, sidc);
+                    ac_sp[in[2]] = sp;
+                }
                 i += len; continue;
             }
-            if (op == OpLoad && len == 4 && in[2] < bound && role[in[2]] > 2 * TP_MAX) {   // %l = the element: the pool's image with the array's sampler
-                int j = role[in[2]] - 2 * TP_MAX - 1; uint32_t im = im0 + (uint32_t)li++, sm = nb++;
-                EMIT(TP_OP(4, OpLoad), timg[j], im, in[3], TP_OP(4, OpLoad), t_samp, sm, tvar[j], TP_OP(5, OpSampledImage), tsi[j], in[2], im, sm);
+            if (op == OpLoad && len == 4 && in[2] < bound && role[in[2]] > 2 * TP_MAX) {   // %l = the element: the pool's image with the array's sampler (or Set 1 sampler for SAMP_UBO)
+                int j = role[in[2]] - 2 * TP_MAX - 1; uint32_t im = im0 + (uint32_t)li++;
+                if (t[j].samp_ubo) {   // PEANUTS(upstream-candidate)
+                    if (!ac_sp[in[3]]) FAIL("the array at binding %u loaded without a sampler chain", t[j].binding);
+                    uint32_t sm = sm0 + sli++;
+                    EMIT(TP_OP(4, OpLoad), timg[j], im, in[3], TP_OP(4, OpLoad), t_samp, sm, ac_sp[in[3]], TP_OP(5, OpSampledImage), tsi[j], in[2], im, sm);
+                } else {
+                    uint32_t sm = nb++;
+                    EMIT(TP_OP(4, OpLoad), timg[j], im, in[3], TP_OP(4, OpLoad), t_samp, sm, tvar[j], TP_OP(5, OpSampledImage), tsi[j], in[2], im, sm);
+                }
                 (*sites)++; i += len; continue;
             }
         }
@@ -1609,13 +1654,13 @@ uint32_t *vka_spv_table_pool(const uint32_t *w, size_t nw, const vka_tabpool *t,
 #undef EMIT
 #undef FAIL
     o.w[3] = nb;
-    free(dset); free(dbind); free(a1); free(a2); free(rty); free(cval); free(dop); free(role); free(nu);
+    free(dset); free(dbind); free(a1); free(a2); free(rty); free(cval); free(ac_sp); free(dop); free(role); free(nu);   // PEANUTS(upstream-candidate): free ac_sp
     *out_nw = o.n; return o.w;
 oom:
     snprintf(err, errn, "out of memory");
 fail:
 none:
-    free(o.w); free(dset); free(dbind); free(a1); free(a2); free(rty); free(cval); free(dop); free(role); free(nu);
+    free(o.w); free(dset); free(dbind); free(a1); free(a2); free(rty); free(cval); free(ac_sp); free(dop); free(role); free(nu);   // PEANUTS(upstream-candidate): free ac_sp
     return NULL;
 }
 #undef TP_OP

@@ -412,6 +412,15 @@ static int vl_learn(VkFormat a, VkFormat b, uint32_t w, uint32_t h) {   // calle
     vl_save();
     return 1;
 }
+// PEANUTS(upstream-candidate): whether (a, b, w, h) is already learned or has room in g_vl (guards vka_tex_id_view_pending_rec against retry loops)
+static int vl_can_list(VkFormat a, VkFormat b, uint32_t w, uint32_t h) {   // caller holds g_vlmu
+    if (!VKA_ENV("DM_VK_VIEW_LEARN", 1) || !vl_pair_ok(a, b)) return 0;
+    vl_load();
+    int same = 0;
+    for (int i = 0; i < g_nvl; i++) { if (g_vl[i].a == a && g_vl[i].b == b && g_vl[i].w == w && g_vl[i].h == h) return 1; same += g_vl[i].a == a && g_vl[i].w == w && g_vl[i].h == h; }
+    return g_nvl < NVL && same < VL_PER_IMAGE;
+}
+static int img_view_upgrade(vka_img *im, VkCommandBuffer cb, VkFormat need, VkFormat need2);   // PEANUTS(upstream-candidate)
 
 static VkImageViewType view_type(int target, uint32_t layers) {
     switch (target) {
@@ -2286,7 +2295,7 @@ vka_img *vka_tex_get(const tex_t *t, VkCommandBuffer cb) {
         // draws it again, and a large depth buffer is not made twice), but not one whose content came from the storage: the new pool's storage is the new texture's content,
         // and its pages were never protected for that image, so its tracking would not see the CPU's writes there and it kept the old pool's texels (tiles of the scene
         // before; docs/reference/nvn-objects.md "An image of a finalized pool taken over with its old content")
-        int lk; for (vka_img *o = t->mem ? live_first(t->mem, &lk) : NULL; o && !im; o = live_next(o, t->mem, &lk)) if (same_shape(o, t, &f, 1) && !(o->base && sparse_gpu(t, &f)) && (!img_pool_dead(o) || o->gpu_owned)) {
+        int lk; for (vka_img *o = t->mem ? live_first(t->mem, &lk) : NULL; o && !im; o = live_next(o, t->mem, &lk)) if (same_shape(o, t, &f, 0) && !(o->base && sparse_gpu(t, &f)) && (!img_pool_dead(o) || o->gpu_owned)) {   // PEANUTS(upstream-candidate): try live upgrade before logging a split
             im = o; if (im->linger) linger_take(im); else im->refs++;   // PEANUTS: a lingering image's reference becomes this texture's (linger_keep)
             int revived = im->pdead;
             if (revived) {
@@ -2294,6 +2303,21 @@ vka_img *vka_tex_get(const tex_t *t, VkCommandBuffer cb) {
                 im->serial = t->serial;
             }
             if (t->pool && (im->pool != t->pool || revived)) { uint64_t fin = nvn_pool_fin(), g = nvn_pool_live(t->pool, NULL, NULL); if (g) { im->pool = t->pool; im->pfin = fin; im->pgen = g; } } }
+        // PEANUTS(upstream-candidate) begin: live format-list upgrade on same-memory format mismatch (e.g. dynamic-res RGBA8 <-> R11G11B10F)
+        if (!im && t->mem && f.kind <= 2 && !compressed(&f)) {
+            int lk2;
+            for (vka_img *o = live_first(t->mem, &lk2); o && !im; o = live_next(o, t->mem, &lk2)) {
+                if (o->mem != t->mem || o->d.target != t->d.target || o->d.width != t->d.width || o->d.height != t->d.height || o->d.depth != t->d.depth || o->d.levels != t->d.levels || o->d.samples != t->d.samples) continue;
+                if (o->f.vk == f.vk || o->f.kind > 2 || o->f.bpb != f.bpb || compressed(&o->f) || (o->base && sparse_gpu(t, &f)) || (img_pool_dead(o) && !o->gpu_owned)) continue;
+                if (cb && (!vka_rp_is_open() || cb != vka_rp_cb()) && img_view_upgrade(o, cb, f.vk, f.view != f.vk ? f.view : VK_FORMAT_UNDEFINED) && same_shape(o, t, &f, 0)) {
+                    im = o; if (im->linger) linger_take(im); else im->refs++;
+                    int revived = im->pdead;
+                    if (revived) { im->pdead = 0; im->track = (im->mode == ST_TRACK); im->serial = t->serial; }
+                    if (t->pool && (im->pool != t->pool || revived)) { uint64_t fin = nvn_pool_fin(), g = nvn_pool_live(t->pool, NULL, NULL); if (g) { im->pool = t->pool; im->pfin = fin; im->pgen = g; } }
+                } else same_shape(o, t, &f, 1);   // could not upgrade now: learn for future images & log as before
+            }
+        }
+        // PEANUTS(upstream-candidate) end
         if (!im) im = level_child(t, &f);   // (a texture over mip levels of a live image: that image)
         if (im && !im->par) big_share(im, t);   // (another texture object of the same storage and shape: DM_VK_BIGIMG_MB diagnostic)
         uint32_t vmin = 0, base = sparse_sampled(t, &f) ? sparse_base(t->pool, t->mem, &t->d, &t->L, &vmin) : 0;
@@ -3385,6 +3409,7 @@ static void bindless_init_once(void) {
 }
 VkDescriptorSet vka_bindless_set(void) { return g_set; }
 uint32_t vka_bindless_tex_slots(void) { return g_set ? g_ntex_slots : 0; }   // PEANUTS: the sampled table's length (vka_shader.c tabpool clamps the IDs a module loads to it)
+uint32_t vka_bindless_samp_slots(void) { return g_set ? g_nsamp_slots : 0; }   // PEANUTS(upstream-candidate): the sampler table's length (vka_shader.c tabpool SAMP_UBO)
 VkDescriptorSetLayout vka_bindless_layout(void) { return g_dsl; }
 // PEANUTS: the tables made before the first pipeline layout (vka_pso.c layout_slow). They were made at the first frame's textures (vka_tex_prepare), so a layout made
 // before the game's first frame (the startup prewarm, the preparing step) had set 0 alone: another layout than the same shaders' at a draw of a later run, and the
@@ -3628,6 +3653,44 @@ static int img_storage_upgrade(vka_img *im, VkCommandBuffer cb, VkFormat need) {
              (unsigned long long)im->serial, im->w, im->h, im->d.format, im->f.vk, im->d.flags, listed ? "without the image flag" : "through a view in another format", listed ? "" : " and that format in its list", named);
     return 1;
 }
+// PEANUTS(upstream-candidate) begin: live format-list upgrade for sampled views and same-memory format aliasing without forcing STORAGE_BIT.
+// Remakes im in place with need (and optional need2) learned in its format list, copies all levels/layers, swaps & re-dirties IDs. Caller holds g_tmu; no render pass open in cb
+static int img_view_upgrade(vka_img *im, VkCommandBuffer cb, VkFormat need, VkFormat need2) {
+    int l1 = !need || img_lists(im, need) || need == raw_unorm_twin(im->f.vk);
+    int l2 = !need2 || img_lists(im, need2) || need2 == raw_unorm_twin(im->f.vk);
+    if (l1 && l2) return 1;
+    if (!cb || (cb == vka_rp_cb() && vka_rp_is_open()) || !VKA_ENV("DM_VK_IMG_UPGRADE", 1) || !VKA_ENV("DM_VK_VIEW_LEARN", 1)) return 0;
+    if (im->par || im->nkids || im->rs || im->rsc || im->aspect != VK_IMAGE_ASPECT_COLOR_BIT || im->f.kind > 2 || compressed(&im->f) || im->holds - (int)im->rb_holds > 1) return 0;
+    pthread_mutex_lock(&g_vlmu);
+    if (!l1) vl_learn(im->f.vk, need, im->w, im->h);
+    if (!l2) vl_learn(im->f.vk, need2, im->w, im->h);
+    pthread_mutex_unlock(&g_vlmu);
+    tex_t t = {0}; t.serial = im->serial; t.mem = (uint8_t *)im->mem; t.d = im->d; t.L = im->L;
+    if (im->usage & VK_IMAGE_USAGE_STORAGE_BIT) t.d.flags |= NVN_TEXTURE_FLAGS_IMAGE;
+    vka_img *n = img_create(&t, &im->f, im->base);
+    if (!n) return 0;
+    if ((!l1 && !img_lists(n, need)) || (!l2 && !img_lists(n, need2))) { g_img_bytes -= n->bytes; img_destroy(n); return 0; }
+    vka_img_barrier(cb, n->img, im->aspect, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
+    VkImageCopy c[16]; uint32_t nc = 0;
+    for (uint32_t lv = 0; lv < im->levels && nc < 16; lv++) {
+        VkImageSubresourceLayers sr = {im->aspect, lv, 0, im->layers};
+        c[nc++] = (VkImageCopy){sr, {0, 0, 0}, sr, {0, 0, 0}, {im->w >> lv ? im->w >> lv : 1, im->h >> lv ? im->h >> lv : 1, im->depth >> lv ? im->depth >> lv : 1}};
+    }
+    vk.vkCmdCopyImage(cb, im->img, VK_IMAGE_LAYOUT_GENERAL, n->img, VK_IMAGE_LAYOUT_GENERAL, nc, c);
+    vka_barrier(cb);
+    VkImage oi = im->img; vka_imem od = im->m; void *ov = im->views; uint64_t ob = im->bytes;
+    im->img = n->img; im->m = n->m; im->views = NULL; im->usage = n->usage; im->cflags = n->cflags; im->nvf = n->nvf; memcpy(im->vf, n->vf, sizeof im->vf); im->bytes = n->bytes; im->fl = n->fl;
+    n->img = oi; n->m = od; n->views = ov; n->bytes = ob; g_img_bytes -= ob;
+    if (im->holds) { n->zold = im->zold; im->zold = n; }
+    else vka_after(vka_fence_last() + 1, img_destroy, n);
+    atomic_fetch_add_explicit(&g_tgen, 1, memory_order_release);
+    int named = (int)redirty_ids(im);
+    static _Atomic int k; if (atomic_fetch_add(&k, 1) < 16)
+        VLOG("texture serial %llu %ux%u format %#x (VkFormat %d): remade with learned view format %d in its list (content copied, %d texture IDs rewritten)",
+             (unsigned long long)im->serial, im->w, im->h, im->d.format, im->f.vk, (int)(!l1 ? need : need2), named);
+    return 1;
+}
+// PEANUTS(upstream-candidate) end
 
 // A shader-image binding's view format need, when it is another uncompressed format of im's texel size that im's format list lacks: the pair is learned for every size of
 // image-intent textures (vl_formats), and need is returned for the caller to remake im with it (img_storage_upgrade). UNDEFINED: none needed, or the pair cannot be listed
@@ -3689,6 +3752,10 @@ static void write_tex(int id, VkCommandBuffer cb, VkWriteDescriptorSet *w, VkDes
     if (im && e->img && im->m.z) { pthread_mutex_lock(&g_tmu); img_own(im, cb); pthread_mutex_unlock(&g_tmu); }   // (shaders write it: memory of its own first)
     if (im && e->img && !(im->usage & VK_IMAGE_USAGE_STORAGE_BIT)) { pthread_mutex_lock(&g_tmu); img_storage_upgrade(im, cb, VK_FORMAT_UNDEFINED); pthread_mutex_unlock(&g_tmu); }
     if (im && e->img) { VkFormat need = img_view_learn(e, im); if (need) { pthread_mutex_lock(&g_tmu); img_storage_upgrade(im, cb, need); pthread_mutex_unlock(&g_tmu); } }
+    if (im && !e->img) {   // PEANUTS(upstream-candidate): upgrade live sampled image on first-run unlisted view format
+        vka_fmt vf = view_fmt(e, im); VkFormat need = vf.view ? vf.view : vf.vk;
+        if (need && need != im->f.vk && need != raw_unorm_twin(im->f.vk)) { pthread_mutex_lock(&g_tmu); if (!img_lists(im, need)) img_view_upgrade(im, cb, need, VK_FORMAT_UNDEFINED); pthread_mutex_unlock(&g_tmu); }
+    }
     VkImageView view = (im && !treg_dead(id, e)) ? view_of(e, im, -1, 0, VK_FORMAT_UNDEFINED, 0, NULL) : VK_NULL_HANDLE;   // PEANUTS
     if (!view) view = g_null_view;
     *serial = view != g_null_view && im ? im->serial : 0;
@@ -3921,6 +3988,10 @@ static VkImageView id_view(int id, VkCommandBuffer cb, uint8_t dim, int storage,
     if (storage && im->m.z) { pthread_mutex_lock(&g_tmu); img_own(im, cb); pthread_mutex_unlock(&g_tmu); }   // (a shader image: memory of its own before the draw writes it; vka_tex_id_storage_pending ended the pass)
     if (!storage && im->m.size >= big_min()) { pthread_mutex_lock(&g_tmu); im->nsamp++; pthread_mutex_unlock(&g_tmu); }   // (DM_VK_BIGIMG_MB: bound for sampling)
     if (storage && (!(im->usage & VK_IMAGE_USAGE_STORAGE_BIT) || need)) { pthread_mutex_lock(&g_tmu); int ok = img_storage_upgrade(im, cb, need); pthread_mutex_unlock(&g_tmu); if (!ok && !(im->usage & VK_IMAGE_USAGE_STORAGE_BIT)) { pthread_mutex_lock(&g_tmu); im_unhold_locked(im); pthread_mutex_unlock(&g_tmu); return VK_NULL_HANDLE; } }
+    if (!storage) {   // PEANUTS(upstream-candidate): live sampled view format upgrade (outside render pass via make_images)
+        VkFormat want_f = ovr ? ovr : vf.view;
+        if (want_f && want_f != im->f.vk && want_f != raw_unorm_twin(im->f.vk)) { pthread_mutex_lock(&g_tmu); if (!img_lists(im, want_f)) img_view_upgrade(im, cb, want_f, VK_FORMAT_UNDEFINED); pthread_mutex_unlock(&g_tmu); }
+    }
     // Bound as a shader image the shader writes (the binding's DMSH_VK_BF_RW, or a host pass's output): the GPU writes it (nvn_mtl.m mtl_tex_gpu_owned: ShaderWrite usage), so
     // its storage is no longer its content. Without this a CPU write near a tracked image's pages re-uploaded stale storage over what a compute pass wrote (DKB's 1x1 R16F
     // texture, re-uploaded in the level). A shader image only read is not a write (vka_wbfollow.h wbf_view_writes: Mario Tennis Fever's glyph cache)
@@ -4046,6 +4117,28 @@ int vka_tex_id_storage_pending(int id) {
     const treg_ent *te = treg_lookup(id);
     smap_ent *e = id > 0 && te->t.serial ? map_get(te->t.serial) : NULL;
     int r = e && e->im && ((!(e->im->usage & VK_IMAGE_USAGE_STORAGE_BIT) && storage_able(e->im, VK_FORMAT_UNDEFINED) && !(e->im->holds - (int)e->im->rb_holds)) || e->im->m.z || e->im->rsc);   // (a zero-shared image gets memory of its own: outside the pass too)   // PEANUTS: rsc (a scaled image is made 1x for the binding: outside the pass too); - rb_holds: a texture readback's hold does not put the upgrade off (img_storage_upgrade), so the pass is ended for it as for an image nobody holds
+    pthread_mutex_unlock(&g_tmu);
+    return r;
+}
+// PEANUTS(upstream-candidate): 1 when a live sampled texture's image lacks the requested view format in its format list and can be remade outside the pass
+int vka_tex_id_view_pending_rec(int id, uint8_t dim) {
+    if (id <= 0) return 0;
+    if (id < (1 << 20) && VKA_ENV("DM_VK_TEX_MEMO", 1) && vm_hit(vm_slot(id, dim), id, dim)) return 0;
+    if (!VKA_ENV("DM_VK_IMG_UPGRADE", 1) || !VKA_ENV("DM_VK_VIEW_LEARN", 1)) return 0;
+    pthread_mutex_lock(&g_tmu);
+    int r = 0;
+    const treg_ent *te = treg_lookup(id);
+    smap_ent *se = te->t.serial ? map_get(te->t.serial) : NULL;
+    vka_img *im = se ? se->im : NULL;
+    if (im && !im->par && !im->nkids && !im->rs && !im->rsc && im->aspect == VK_IMAGE_ASPECT_COLOR_BIT && im->f.kind <= 2 && !compressed(&im->f) && !(im->holds - (int)im->rb_holds)) {
+        vka_fmt vf = view_fmt(te, im);
+        int want = dim & DMSH_VK_DIM_SINT ? 2 : dim & DMSH_VK_DIM_UINT ? 1 : 0, have = vf.kind == 1 ? 1 : vf.kind == 2 ? 2 : 0;
+        VkFormat ovr = (want != have && !(vf.kind >= 3 && want == 0)) ? class_twin(vf.vk, want) : VK_FORMAT_UNDEFINED;
+        VkFormat need = ovr ? ovr : vf.view;
+        if (need && need != im->f.vk && need != raw_unorm_twin(im->f.vk) && !img_lists(im, need)) {
+            pthread_mutex_lock(&g_vlmu); r = vl_can_list(im->f.vk, need, im->w, im->h); pthread_mutex_unlock(&g_vlmu);
+        }
+    }
     pthread_mutex_unlock(&g_tmu);
     return r;
 }
