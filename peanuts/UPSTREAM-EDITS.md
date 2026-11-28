@@ -3111,3 +3111,14 @@ On-device re-test of Round 1 (`15,266` frames / 4.5 min on Adreno 840 Turnip Gen
 | `dm/games/010019A01E2F2000/README.md` | 2 | Round 1 on-device metrics, Round 2 fixes, and `vk_prewarm.bin` seed | inside Peanuts-owned profile note |
 
 Tests: NDK 28.2 arm64 clang (`-O2 -Wall -D_GNU_SOURCE`) compiled all 9 touched `.c` files with 0 warnings on added/modified lines; real MP4 SPIR-V validated 12/12 PASS via `spirv-val --target-env vulkan1.3` (`21cc62a611f98826`, `767b6c397c983eab`, all 10 GS TF shaders, plus `vka_d24s8_spv.h` on `vulkan1.1`); no shader-chain file touched. Upstream candidate: yes for all 13 `dm/gfx/vk_android/*` files.
+
+### Metroid Prime 4: Beyond (`010019A01E2F2000`): 808-key prewarm reseed (2026-11-28)
+
+The Round 2 re-test (`489/489` seed keys loaded, `0` skipped draws through frame 4,500) then streamed the open world and made `1,055` graphics pipelines, skipping `3,933` draws waiting for async pipelines (`149` queued, deepest queue `27`, longest wait `650 ms`, `+2,010` at f8100–8400; 1 background compile at once). The run's `vk_pipelines.keys` grew to `808` vertex keys, a superset of the seed's `489`, with the same key layout as this host (`3710792d`, recomputed from `vka_gkey.h` at this commit). Reseeded with `dm/tools/vk_prewarm.py seed 010019A01E2F2000 <vk_pipelines.keys>` (byte-identical to the device list).
+
+| File | Hunks | Change | Marker |
+|---|---|---|---|
+| `dm/games/010019A01E2F2000/vk_prewarm.bin` | binary | 489 → 808 Turnip vertex pipeline keys (layout `3710792d`, 213,336 B) | allow-listed in `peanuts/upstream-unmarked.txt` (entry updated) |
+| `dm/games/010019A01E2F2000/README.md` | 2 | status line and the prewarm seed entry | inside Peanuts-owned profile note |
+
+Tests: `vk_prewarm.py show` on the new seed: 808 keys (808 vertex), key size 992, layout `3710792d`, 213,336 bytes; `dm/tools/tests/test_vk_prewarm.py` passes. No C file touched.
