@@ -604,7 +604,9 @@ static vka_img *img_create_(const tex_t *t, const vka_fmt *f, uint32_t base, int
     // that view (EXTENDED_USAGE); views in formats without it leave storage out (vka_view)
     if (!(u & VK_IMAGE_USAGE_STORAGE_BIT) && (d->flags & NVN_TEXTURE_FLAGS_IMAGE) && ubwc && f->kind <= 2)
         for (int k = 0; k < im->fl.nx; k++) if (feats((VkFormat)im->fl.x[k]) & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) { u |= VK_IMAGE_USAGE_STORAGE_BIT; fl |= VK_IMAGE_CREATE_EXTENDED_USAGE_BIT; break; }
-    if (!res && !is3d && !is1d && im->w == im->h && im->layers >= 6 && im->layers % 6 == 0 && im->samples == 1) fl |= VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
+    // PEANUTS(upstream-candidate): cube-compatible with 6 layers or more, whole cubes or not (Vulkan asks no more): NVN takes a cube view of any range of 6 layers of a
+    // square 2D array, and a texture viewed so whose layer count is not a multiple of 6 had no view of its shape (view_of)
+    if (!res && !is3d && !is1d && im->w == im->h && im->layers >= 6 && im->samples == 1) fl |= VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
     uint32_t rtw = 0, rth = 0, rtd = 0; int ntl = res ? nvn_tex_sparse_tiles(d, &rtw, &rth, &rtd) : 0;
     if (res) {   // the format takes sparse residency at this shape, with the usage it would have (storage use dropped: sampled sparse textures have none)
         VkImageFormatProperties sp = {0}; uint32_t nsp = 0;
@@ -3248,14 +3250,17 @@ static VkImageView g_null_view;
 // depth tests (each one that reads the pool then runs its tests after shading). Needs fragmentStoresAndAtomics and update-after-bind storage buffers beyond set 0's
 // (a vertex-pipeline module also vertexPipelineStoresAndAtomics, else it reports nothing). Idea and bitmap layout after Anka Native's texture-use feedback (MIT, copyright 2026
 // seedds and 2026 EddizEge), which needs a library built with it; here no library change
-enum { PFB_BYTES = 1 << 17, PFB_RING = 8, PFB_WANT = 1, PFB_NULL = 2, PFB_MADE = 4 };
+// PEANUTS(upstream-candidate): an ID whose image was made for a read but has no view of the shape its registration names (view_of) is PFB_FAIL: its slot keeps the null
+// view, logged once (write_tex), and a read of it does not make it again (pfb_hit) until it is registered again (treg clears PFB_MADE and PFB_FAIL); made and again count only
+// slots that got a view. Before, each read of such an ID wrote the null view again and counted it made (and, the next time, made again) for as long as it was read
+enum { PFB_BYTES = 1 << 17, PFB_RING = 8, PFB_WANT = 1, PFB_NULL = 2, PFB_MADE = 4, PFB_FAIL = 8 };
 static _Atomic int g_pfb = -1;   // -1 not decided; 0 off; 1 on (the bitmap and the ring made)
 static vka_span g_pfb_map, g_pfb_ring;
 static VkDescriptorSetLayout g_pfb_dsl; static VkDescriptorPool g_pfb_dpool; static VkDescriptorSet g_pfb_set;   // the bitmap's set (made in bindless_init)
 static struct { uint64_t fence; uint32_t n; int busy; } g_pfb_r[PFB_RING];   // (under g_tmu)
 static _Atomic int g_pfb_any;   // the submission being recorded has a draw or dispatch that reads the pool
 static uint8_t *g_pfb_st;   // (under g_tmu) per texture ID: PFB_WANT, PFB_NULL (its slot was last written with the null view)
-static uint64_t g_pfb_nrb, g_pfb_skip, g_pfb_hits, g_pfb_wants, g_pfb_made, g_pfb_made_b, g_pfb_again, g_pfb_logged;   // (under g_tmu)
+static uint64_t g_pfb_nrb, g_pfb_skip, g_pfb_hits, g_pfb_wants, g_pfb_made, g_pfb_made_b, g_pfb_again, g_pfb_logged, g_pfb_fail, g_pfb_adopt;   // (under g_tmu)   // PEANUTS(upstream-candidate): fail, adopt
 static int pfb_avail(void) {
     int v = atomic_load(&g_pfb);
     if (v >= 0) return v;
@@ -3334,6 +3339,7 @@ static void pfb_hit(int id, uint64_t frame, uint64_t fence) {
     smap_ent *se = map_get(e->t.serial); vka_img *im = se ? se->im : NULL;
     if (im) { if (im->last_frame < frame) im->last_frame = frame; if (im->last_fence < fence) im->last_fence = fence; }
     if (im && !(g_pfb_st[id] & PFB_NULL)) return;   // (its slot names its image)
+    if (im && (g_pfb_st[id] & PFB_FAIL)) return;   // PEANUTS(upstream-candidate): (its image has no view of its registered shape: not made again until registered again)
     if (!(g_pfb_st[id] & PFB_WANT)) { g_pfb_st[id] |= PFB_WANT; g_pfb_wants++; }
     dirty(&g_tdirty, &g_ntd, &g_tdcap, &g_tdflag, 1 << 20, id);
 }
@@ -3366,8 +3372,10 @@ static void pfb_consume_locked(void) {
     }
     if (g_pfb_nrb >= g_pfb_logged + 1800 || (g_pfb_nrb && !g_pfb_logged)) {
         g_pfb_logged = g_pfb_nrb;
-        VLOG("texture pool reads: %llu readbacks (%llu put off, every slot waiting), %llu IDs read in them, %llu slots made for a read (%llu images made, %.1f MiB, %llu of them for an ID made before: evicted and read again)",
-             (unsigned long long)g_pfb_nrb, (unsigned long long)g_pfb_skip, (unsigned long long)g_pfb_hits, (unsigned long long)g_pfb_wants, (unsigned long long)g_pfb_made, g_pfb_made_b / 1048576.0, (unsigned long long)g_pfb_again);
+        VLOG("texture pool reads: %llu readbacks (%llu put off, every slot waiting), %llu IDs read in them, %llu slots made for a read (%llu images made, %.1f MiB, %llu of them for an ID made before: evicted and read again; "
+             "%llu with no view of their registered shape: null view, not made again); %llu slots named an image of their storage and shape at their write",   // PEANUTS(upstream-candidate)
+             (unsigned long long)g_pfb_nrb, (unsigned long long)g_pfb_skip, (unsigned long long)g_pfb_hits, (unsigned long long)g_pfb_wants, (unsigned long long)g_pfb_made, g_pfb_made_b / 1048576.0, (unsigned long long)g_pfb_again,
+             (unsigned long long)g_pfb_fail, (unsigned long long)g_pfb_adopt);
     }
 }
 
@@ -3441,6 +3449,7 @@ static void treg(int id, const tex_t *t, const view_t *v, int img) {
     if (id >= TREG_GPU) { pthread_mutex_unlock(&g_tmu); return; }   // PEANUTS(upstream-candidate): directly bound; not addressable in Vulkan set 1
     if (g_gpu_end <= id) g_gpu_end = id + 1;
     dirty(&g_tdirty, &g_ntd, &g_tdcap, &g_tdflag, 1 << 20, id);
+    if (g_pfb_st && id < (1 << 20)) g_pfb_st[id] &= (uint8_t)~(PFB_MADE | PFB_FAIL);   // PEANUTS(upstream-candidate): another texture at the ID: not made for a read yet, nor refused
     if (!g_tver) g_tver = calloc(1 << 20, sizeof *g_tver);
     if (g_tver) atomic_fetch_add_explicit(&g_tver[id], 1, memory_order_release);
     if (!g_tisbuf) g_tisbuf = calloc(1 << 20, 1);
@@ -3551,7 +3560,13 @@ static int fb_pin_of(int sid) {
 // The aspects of such views since the last vka_tex_fb_loop_take, on the recording thread (views of a pass's own target are never memoized: view_of runs at each draw)
 static _Thread_local uint32_t t_fb_loop;
 uint32_t vka_tex_fb_loop_take(void) { uint32_t m = t_fb_loop; t_fb_loop = 0; return m; }
+// PEANUTS(upstream-candidate): why view_of made no view, on the recording thread (write_tex's diagnostic). why 0: it made one, or image_view refused (which logs itself)
+enum { VREJ_RANGE = 1, VREJ_1D, VREJ_3D, VREJ_CUBE };
+typedef struct { int why, vt; uint32_t l0, nl, a0, na; } vrej_t;
+static _Thread_local vrej_t t_vrej;
+static VkImageView vrej(int why, int vt, uint32_t l0, uint32_t nl, uint32_t a0, uint32_t na) { t_vrej = (vrej_t){why, vt, l0, nl, a0, na}; return VK_NULL_HANDLE; }
 static VkImageView view_of(const treg_ent *e, vka_img *im, int vt_want, int storage, VkFormat ovr, int strict, VkFormat *actual) {   // PEANUTS
+    t_vrej.why = 0;   // PEANUTS(upstream-candidate)
     vka_fmt f; const view_t *v = e->has_v ? &e->v : NULL;
     if (!vka_fmt_of(v && v->set_format ? v->format : e->t.d.format, &f)) f = im->f;
     uint32_t tl = im->base + im->levels - im->lvk, l0 = v && v->set_levels ? v->base_level : 0, nl = v && v->set_levels && v->nlevels ? v->nlevels : tl > l0 ? tl - l0 : 1;
@@ -3564,7 +3579,7 @@ static VkImageView view_of(const treg_ent *e, vka_img *im, int vt_want, int stor
     int img3d = im->d.target == NVN_TEXTURE_TARGET_3D;
     uint32_t dmax = img3d ? (im->depth ? im->depth : 1) : im->layers;
     uint32_t a0 = v && v->set_layers ? v->min_layer : 0, na = v && v->set_layers && v->nlayers ? v->nlayers : (a0 < dmax ? dmax - a0 : 1);
-    if (l0 >= im->levels || a0 >= dmax) return VK_NULL_HANDLE;
+    if (l0 >= im->levels || a0 >= dmax) return vrej(VREJ_RANGE, vt_want, l0, nl, a0, na);   // PEANUTS(upstream-candidate): (why)
     if (l0 + nl > im->levels) nl = im->levels - l0;
     if (a0 + na > dmax) na = dmax - a0;
     // PEANUTS(upstream-candidate) begin: the pinned level alone, else the levels below (fb_view_levels; upstream cut to the levels below only)
@@ -3588,11 +3603,12 @@ static VkImageView view_of(const treg_ent *e, vka_img *im, int vt_want, int stor
     // PEANUTS: a 3D image also takes a 2D or 2D-array view of one or more of its depth slices (img_create's VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT, Vulkan 1.1
     // maintenance1), which the mismatch below used to reject outright for every non-3D view of a 3D image ("texture ID N has no view of shape 0x1" for an 8x8x8 3D
     // texture viewed through a registration whose target was overridden to 2D for one Z slice: it read as unbound instead of that slice)
-    if (vt == VK_IMAGE_VIEW_TYPE_1D || vt == VK_IMAGE_VIEW_TYPE_1D_ARRAY) return VK_NULL_HANDLE;   // no 1D images (img_create)
-    if (img3d ? (vt != VK_IMAGE_VIEW_TYPE_3D && vt != VK_IMAGE_VIEW_TYPE_2D && vt != VK_IMAGE_VIEW_TYPE_2D_ARRAY) : vt == VK_IMAGE_VIEW_TYPE_3D) return VK_NULL_HANDLE;
+    if (vt == VK_IMAGE_VIEW_TYPE_1D || vt == VK_IMAGE_VIEW_TYPE_1D_ARRAY) return vrej(VREJ_1D, vt, l0, nl, a0, na);   // no 1D images (img_create)   // PEANUTS(upstream-candidate): (why)
+    if (img3d ? (vt != VK_IMAGE_VIEW_TYPE_3D && vt != VK_IMAGE_VIEW_TYPE_2D && vt != VK_IMAGE_VIEW_TYPE_2D_ARRAY) : vt == VK_IMAGE_VIEW_TYPE_3D) return vrej(VREJ_3D, vt, l0, nl, a0, na);   // PEANUTS(upstream-candidate): (why)
     if (img3d && vt != VK_IMAGE_VIEW_TYPE_3D) nl = 1;   // PEANUTS: a slice view of a 3D image is one level (Vulkan: levelCount 1 for a 2D/2D-array view of a 3D image)
     if (vt == VK_IMAGE_VIEW_TYPE_CUBE || vt == VK_IMAGE_VIEW_TYPE_CUBE_ARRAY) {
-        if (im->w != im->h || im->layers < 6 || im->layers % 6 || im->samples > 1 || na < 6) return VK_NULL_HANDLE;
+        // PEANUTS(upstream-candidate): the image cube-compatible as img_create makes it (6 layers or more; a count not a multiple of 6 was refused here: no view at all)
+        if (im->w != im->h || im->layers < 6 || im->samples > 1 || na < 6) return vrej(VREJ_CUBE, vt, l0, nl, a0, na);
         if (vt == VK_IMAGE_VIEW_TYPE_CUBE) na = 6; else na -= na % 6;
     } else if (vt == VK_IMAGE_VIEW_TYPE_1D || vt == VK_IMAGE_VIEW_TYPE_2D) na = 1;
     else if (vt == VK_IMAGE_VIEW_TYPE_3D) { a0 = 0; na = 1; }
@@ -3721,6 +3737,15 @@ static int treg_dead(int id, const treg_ent *e) {
     if (dead) { static _Atomic int n; if (atomic_fetch_add(&n, 1) < 8) VLOG("texture ID %d (serial %llu, storage %p): its pool %p was finalized after the registration: null view", id, (unsigned long long)e->t.serial, (void *)e->t.mem, (const void *)e->t.pool); }
     return dead;
 }
+// PEANUTS(upstream-candidate): whether texture t's storage holds a live image of its shape that vka_tex_get takes over for it (the same test; caller holds g_tmu). A slot
+// written while its texture has no image of its own names that one (write_tex): another texture object over the same memory, made again with a new serial (a transient
+// target of a frame graph registered at a new ID), gets the image its pass draws at no cost in memory, where its slot read the null view until a read through the pool
+// made it a submission later (DM_VK_POOL_FB, by then often another texture). Reads in a Metroid Prime 4 run fit that: 3,627 pool reads, 3,624 of a null slot
+static int live_shaped_locked(const tex_t *t) {
+    vka_fmt f; if (!t->mem || !vka_fmt_of(t->d.format, &f)) return 0;
+    int lk; for (vka_img *o = live_first(t->mem, &lk); o; o = live_next(o, t->mem, &lk)) if (same_shape(o, t, &f, 0) && !(o->base && sparse_gpu(t, &f)) && (!img_pool_dead(o) || o->gpu_owned)) return 1;
+    return 0;
+}
 static void write_tex(int id, VkCommandBuffer cb, VkWriteDescriptorSet *w, VkDescriptorImageInfo *ii, uint64_t *serial) {   // caller holds g_tmu; it is let go while the image is made. serial: the image's (0: the null view)
     treg_ent ent = *treg_lookup(id), *e = &ent;   // PEANUTS(upstream-candidate)
     if (e->img && VKA_ENV("DM_VK_IMG_UPGRADE", 1)) e->t.d.flags |= NVN_TEXTURE_FLAGS_IMAGE;   // an image registration is image intent (nvn_mtl.m image_prepare), with or without the texture's IMAGE flag
@@ -3734,6 +3759,7 @@ static void write_tex(int id, VkCommandBuffer cb, VkWriteDescriptorSet *w, VkDes
     int want = g_pfb_st && (g_pfb_st[id] & PFB_WANT), eager = want || VKA_ENV("DM_VK_EAGER_TEX", 0);
     if (want) g_pfb_st[id] &= (uint8_t)~PFB_WANT;
     vka_img *im = NULL;
+    if (!eager && !e->img && e->t.serial && !map_get(e->t.serial) && live_shaped_locked(&e->t)) { eager = 1; g_pfb_adopt++; }   // PEANUTS(upstream-candidate): live_shaped_locked
     if (eager) {
         pthread_mutex_unlock(&g_tmu);
         nvn_pool_use(1);
@@ -3756,13 +3782,27 @@ static void write_tex(int id, VkCommandBuffer cb, VkWriteDescriptorSet *w, VkDes
         vka_fmt vf = view_fmt(e, im); VkFormat need = vf.view ? vf.view : vf.vk;
         if (need && need != im->f.vk && need != raw_unorm_twin(im->f.vk)) { pthread_mutex_lock(&g_tmu); if (!img_lists(im, need)) img_view_upgrade(im, cb, need, VK_FORMAT_UNDEFINED); pthread_mutex_unlock(&g_tmu); }
     }
-    VkImageView view = (im && !treg_dead(id, e)) ? view_of(e, im, -1, 0, VK_FORMAT_UNDEFINED, 0, NULL) : VK_NULL_HANDLE;   // PEANUTS
+    int dead = im && treg_dead(id, e);   // PEANUTS(upstream-candidate)
+    VkImageView view = (im && !dead) ? view_of(e, im, -1, 0, VK_FORMAT_UNDEFINED, 0, NULL) : VK_NULL_HANDLE;   // PEANUTS
+    int refused = im && !dead && !view;   // PEANUTS(upstream-candidate): an image, but no view of the shape the registration names (view_of; t_vrej says why)
+    if (refused) {   // PEANUTS(upstream-candidate): logged for the first 16, and the first of each reason
+        static _Atomic int n, seen; int bit = 1 << (t_vrej.why & 7), first = !(atomic_fetch_or(&seen, bit) & bit);
+        static const char *why[] = {"the image view was refused", "its level or layer range starts past the image", "a 1D view", "3D and not 3D",
+                                    "a cube view of an image not square, of fewer than 6 layers or multisampled, or of a range of fewer than 6 layers"};
+        const view_t *v = e->has_v ? &e->v : NULL;
+        if (atomic_fetch_add(&n, 1) < 16 || first)
+            VLOG("texture ID %d (serial %llu, target %d, view target %d, %ux%ux%u levels %u, format %#x, view format %#x): its image (target %d, %ux%u layers %u levels %u samples %u, VkFormat %d) "
+                 "has no view of the shape the registration names: %s (view type %d, levels %u+%u, layers %u+%u); the slot reads the null view, and a read through the pool does not make it again until the ID is registered again",
+                 id, (unsigned long long)e->t.serial, e->t.d.target, v && v->set_target ? v->target : -1, e->t.d.width, e->t.d.height, e->t.d.depth, e->t.d.levels, e->t.d.format, v && v->set_format ? v->format : -1,
+                 im->d.target, im->w, im->h, im->layers, im->levels, im->samples, im->f.vk, why[t_vrej.why >= 0 && t_vrej.why <= VREJ_CUBE ? t_vrej.why : 0], t_vrej.vt, t_vrej.l0, t_vrej.nl, t_vrej.a0, t_vrej.na);
+    }
     if (!view) view = g_null_view;
     *serial = view != g_null_view && im ? im->serial : 0;
     pthread_mutex_lock(&g_tmu);
     if (g_pfb_st && !e->img) {   // (whether the slot holds the null view: a pool read of it asks for its image, pfb_hit)
-        if (view == g_null_view) g_pfb_st[id] |= PFB_NULL; else g_pfb_st[id] &= (uint8_t)~PFB_NULL;
-        if (want && im) { g_pfb_made++; g_pfb_made_b += im->bytes; if (g_pfb_st[id] & PFB_MADE) g_pfb_again++; g_pfb_st[id] |= PFB_MADE; }   // (again: an ID whose image a read made before, evicted since)
+        if (view == g_null_view) g_pfb_st[id] |= PFB_NULL; else g_pfb_st[id] &= (uint8_t)~(PFB_NULL | PFB_FAIL);   // PEANUTS(upstream-candidate): (FAIL)
+        if (refused && !(g_pfb_st[id] & PFB_FAIL)) { g_pfb_st[id] |= PFB_FAIL; g_pfb_fail++; }   // PEANUTS(upstream-candidate): PFB_FAIL
+        if (want && im && view != g_null_view) { g_pfb_made++; g_pfb_made_b += im->bytes; if (g_pfb_st[id] & PFB_MADE) g_pfb_again++; g_pfb_st[id] |= PFB_MADE; }   // (again: an ID whose image a read made before, evicted since)   // PEANUTS(upstream-candidate): a view only
     }
     im_unhold_locked(im);
     if (im && e->img) { pthread_mutex_unlock(&g_tmu); vka_img_written(im); pthread_mutex_lock(&g_tmu); }   // an image registration: shaders write it (vka_tex_id_view)
