@@ -3135,3 +3135,35 @@ With `DM_VK_PSO_ASYNC` on, a draw whose pipeline a background thread is still ma
 | `dm/games/010019A01E2F2000/README.md` | 1 | the fix and the new counters | inside Peanuts-owned profile note |
 
 Tests: NDK 28.2 arm64 clang (`-O2 -Wall -D_GNU_SOURCE`) compiled `vka_pso.c` and `vka_draw.c` with 0 warnings on added/modified lines (the 1 warning in `vka_pso.c` is the pre-existing `-Wbitwise-conditional-parentheses` in `prec_hash`); `dm/host/tests/t_android_psosync.c` passes `-fsyntax-only -Wall -Werror` against the changed header (not run: no Linux host here); `dm/tools/tests/test_env_switches.py` and `test_vk_prewarm.py` pass. Not run on a device. Upstream candidate: yes for the 3 `dm/gfx/vk_android/*` files.
+
+### Texture pool reads: a refused early-tests twin falls back to the late module (2026-11-29)
+
+`csm_pfb` (`vka_shader.c`) gives a pixel module that gets `EarlyFragmentTests` a twin without them, which `vka_shader_pfb_pick` hands to alpha-to-coverage pipelines and to alpha-test pipelines of a module whose only discard is the alpha test. When there was no twin, the module was meant to be made again without the mode and serve every pipeline. The test for that was `lm || !l`: a twin module the driver refused (`vkCreateShaderModule` failed, `lm` reset to null) has its words made (`l` set), so the test was false and the early module stayed for every pipeline, alpha-to-coverage and alpha-test ones included (a discarded or masked fragment would still write depth). The fallback is now decided by whether the twin was stored (`reg`). `g_pfb_early` counts a module once its twin is stored, so the `texture pool reads:` line's `pixel modules with early depth tests and a twin without` count stays exact, and the first 8 fallbacks are logged with their cause (`texture pool reads: a pixel module's twin without early depth tests was not made (...)`). Found by the Metroid Prime 4 Round 3 early-tests audit; no case seen in a log, as the failure needs the driver to refuse the second module.
+
+| File | Hunks | Change | Marker |
+|---|---|---|---|
+| `dm/gfx/vk_android/vka_shader.c` | 1 | `csm_pfb`: `reg` decides the fallback, `g_pfb_early` counted on registration, fallback log | `// PEANUTS(upstream-candidate)` |
+
+Tests: NDK 28.2 arm64 clang (`-O2 -Wall -D_GNU_SOURCE`) compiled `vka_shader.c` with 0 diagnostics (0 at `4ec9a638`). Not run on a device; the default path (twin made and stored) is unchanged. Upstream candidate: yes.
+
+### A draw sampling depth its pass already wrote ends the pass first (2026-11-29)
+
+`draw_body` ended an open pass before a draw that samples the pass's depth attachment only after a `SET_RT` of the same targets (`R.rt_cont`), or after a game barrier kept inside the pass (`bar_hazard`), and before a depth write after such a sample (`R.dread`). A draw that samples the depth after the pass itself wrote it (a depth clear as the load op or inside the pass, an earlier draw with depth writes on), with no barrier or `SET_RT` between, stayed in the pass. The feedback loop is announced only for a draw that also writes depth (`fbl_seen` and `DY.dw`), so this draw sampled an attachment the pass had written without it, which Vulkan does not allow. Turnip in tile memory then samples the image in memory, which still holds the depth from before the pass; Qualcomm's 891.14 driver reports no feedback-loop extension, so the loop cannot be announced there at all. `R.dwrote` now records a depth write in the open pass (`rp_begin`: depth `loadOp` `CLEAR` or a late depth clear; `vka_rp_clear` inside the pass; `DY.dw` at a draw), and such a sampling draw ends the pass, so it opens a new one with `LOAD` after the pass-end barrier. `DM_VK_DS_READ_END=0` (live) restores the old rule. The barrier statistics line adds `; N passes ended at a draw sampling the depth its pass wrote (DM_VK_DS_READ_END)` per frame, and is also printed when only that count moved. Texture-pool reads are still seen only by `bar_hazard`. Found in the Metroid Prime 4 Round 3 depth audit: three fragment shaders there sample their pass's 1436x808 depth while writing it (announced). How often the read-only case happens there is not logged in the Round 2 runs; the new counter shows it.
+
+| File | Hunks | Change | Marker |
+|---|---|---|---|
+| `dm/gfx/vk_android/vka_draw.c` | 10 | `R.dwrote`, `g_dsr_end`, `ds_read_end()`, set in `rp_begin` / `vka_rp_clear` / after `DY.dw`, the pass end in the depth-sampling block of `draw_body`, `vka_rp_bar_stats` count | `// PEANUTS(upstream-candidate)` (helper in its own `PEANUTS(upstream-candidate) begin`/`end` span) |
+| `docs/env_switches.tsv`, `docs/advanced_settings.tsv` | 1, 1 | `DM_VK_DS_READ_END` rows | `[PEANUTS(upstream-candidate)]` in the meaning |
+
+Tests: NDK 28.2 arm64 clang (`-O2 -Wall -D_GNU_SOURCE`) compiled `vka_draw.c` with 0 diagnostics (0 at `4ec9a638`); `test_env_switches.py`, `test_advanced_settings.py`, `test_android_advanced.py` pass. Not run on a device. Upstream candidate: yes.
+
+### `DM_VK_DEPTH_EQ_RELAX`: an A/B for depth `EQUAL` against a prepass of other shaders (2026-11-29)
+
+There was no way to test whether a colour pass that tests `EQUAL` against a depth prepass drawn by other vertex shaders loses fragments to depths that differ in the last bit, except the `mesh_prepass_cut` profile rows (`eq_relax`). The library already marks every vertex and geometry stage's position `Invariant` (Ryujinx `Declarations.cs`, with the chain's relaxed precision; Metroid Prime 4's library has 129,992 vertex and 19 geometry entries, all decorated), so a difference would be the driver's. `DM_VK_DEPTH_EQ_RELAX` (diagnostic, live, default 0) draws an `EQUAL` test as `LEQUAL`, or as `GEQUAL` when the pass's draws test toward greater depth. Without such draws in the pass, it uses the last depth tests into the same depth image (`zdir_note` / `zdir_of`, 8 recent images). `2` / `3` force `LEQUAL` / `GEQUAL`. The compare op is dynamic state, so no pipeline key or prewarm record changes. The first changes are logged (`depth: EQUAL tests drawn as ... (DM_VK_DEPTH_EQ_RELAX=...)`, up to 16).
+
+| File | Hunks | Change | Marker |
+|---|---|---|---|
+| `dm/gfx/vk_android/vka_draw.c` | 5 | `R.dimg`, `zdir_note` / `zdir_of` / `eq_relaxed()` (inside the `ds_read_end` span), the relaxed compare in `draw_body`, the direction noted in the depth-statistics block | `// PEANUTS(upstream-candidate)` |
+| `docs/env_switches.tsv`, `docs/advanced_settings.tsv` | 1, 1 | `DM_VK_DEPTH_EQ_RELAX` rows | `[PEANUTS(upstream-candidate)]` in the meaning |
+
+Tests: NDK 28.2 arm64 clang (`-O2 -Wall -D_GNU_SOURCE`) compiled `vka_draw.c` with 0 diagnostics; `test_env_switches.py`, `test_advanced_settings.py`, `test_android_advanced.py` pass. Default off: no change unless set. Not run on a device. Upstream candidate: yes (diagnostic).

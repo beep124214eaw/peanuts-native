@@ -227,16 +227,20 @@ static VkResult VKAPI_CALL csm_pfb(VkDevice d, const VkShaderModuleCreateInfo *c
     if (r) return r;
     uint64_t nm = atomic_fetch_add(&g_pfb_mods, 1) + 1; atomic_fetch_add(&g_pfb_sites, (uint64_t)sites);
     if (kind) {   // the twin without EarlyFragmentTests
-        atomic_fetch_add(&g_pfb_early, 1);
         size_t ln = 0; int ls = 0, lk = 0; uint32_t *l = vka_spv_pool_fb(ci->pCode, ci->codeSize / 4, DMSH_VK_SET_POOL, DMSH_VK_POOL_TEX_BINDING, VKA_POOL_FB_SET, VKA_POOL_FB_BINDING, fl & ~(unsigned)VKA_PFB_EARLY,
                                                             DMSH_VK_SPEC_ALPHA_FUNC, &ln, &ls, &lk, err, sizeof err);
-        VkShaderModule lm = VK_NULL_HANDLE;
+        VkShaderModule lm = VK_NULL_HANDLE; int lw = l != NULL, reg = 0;   // PEANUTS(upstream-candidate): lw, the twin's words made; reg, the twin stored
         if (l) { c2.codeSize = ln * 4; c2.pCode = l; if (g_csm_next(d, &c2, a, &lm)) lm = VK_NULL_HANDLE; free(l); }
         pthread_mutex_lock(&g_twmu);
         if (lm && g_ntw == g_twcap) { size_t nc = g_twcap ? 2 * g_twcap : 256; pfb_twin *n = realloc(g_tw, nc * sizeof *n); if (n) { g_tw = n; g_twcap = nc; } }
-        if (lm && g_ntw < g_twcap) { g_tw[g_ntw++] = (pfb_twin){*m, lm, kind}; lm = VK_NULL_HANDLE; }
+        if (lm && g_ntw < g_twcap) { g_tw[g_ntw++] = (pfb_twin){*m, lm, kind}; lm = VK_NULL_HANDLE; reg = 1; }   // PEANUTS(upstream-candidate): reg
         pthread_mutex_unlock(&g_twmu);
-        if (lm || !l) {   // no twin: the module without the mode serves every pipeline (late tests: correct, slower)
+        if (reg) atomic_fetch_add(&g_pfb_early, 1);   // PEANUTS(upstream-candidate): counted once its twin is stored
+        else {   // no twin: the module without the mode serves every pipeline (late tests: correct, slower). PEANUTS(upstream-candidate): decided by reg (below)
+            // PEANUTS(upstream-candidate): `lm || !l` missed a twin module the driver refused (lm reset, l set), which kept the early module for the
+            // alpha-to-coverage and alpha-test pipelines too: fragments those discard or mask would still have written depth
+            static _Atomic int nlog; if (atomic_fetch_add(&nlog, 1) < 8) VLOG("texture pool reads: a pixel module's twin without early depth tests was not made (%s): the module without them serves every pipeline",   // PEANUTS(upstream-candidate)
+                                                                         !lw ? (err[0] ? err : "rewrite refused") : lm ? "no room in the twin table" : "vkCreateShaderModule failed");   // PEANUTS(upstream-candidate)
             if (lm) g_dsm_next(d, lm, a);
             g_dsm_next(d, *m, a); *m = VK_NULL_HANDLE;
             uint32_t *w2 = vka_spv_pool_fb(ci->pCode, ci->codeSize / 4, DMSH_VK_SET_POOL, DMSH_VK_POOL_TEX_BINDING, VKA_POOL_FB_SET, VKA_POOL_FB_BINDING, fl & ~(unsigned)VKA_PFB_EARLY, DMSH_VK_SPEC_ALPHA_FUNC, &ln, &ls, &lk, err, sizeof err);
