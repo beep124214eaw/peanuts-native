@@ -209,7 +209,7 @@ static struct {
     int swrite;                                          // a draw of the pass wrote memory (storage buffers or images, raw global stores, a geometry shader's claim)
     int bar_pending;                                     // a game barrier came inside the pass and was taken there (vka_rp_game_barrier): the draws after it are checked (bar_hazard)
     int rt_cont, dread;                                  // SET_RT continued the pass; a draw of the pass sampled its depth attachment
-    int dwrote;                                          // PEANUTS(upstream-candidate): the pass wrote its depth so far (a clear at its begin or inside it, a draw writing depth; ds_read_end)
+    int dwrote; const void *dimg;                        // PEANUTS(upstream-candidate): the pass wrote its depth so far (a clear at its begin or inside it, a draw writing depth; ds_read_end); its depth image (zdir_of)
     struct { vka_img *im, *sh; uint32_t lv, l0, nl, bw, bh; } bc[8]; int nbc;   // block-compressed targets drawn through their shadows (bcrt_attach), copied back at the pass end
     int rsc; float rsf;                                  // PEANUTS: its targets are scaled images (DM_RES_SCALE, vka_rp_rs), and the factor (1.0 when not): viewports and scissors are scaled by it
 } R;
@@ -748,7 +748,7 @@ static int rp_begin(const p_set_rt *rt, int has_rt, const p_scissor *sc, int has
     else if (VKA_ENV("DM_VK_DS_PASS", 1)) ds_forget();   // PEANUTS(upstream-candidate): the depth / stencil state set again in each pass (ds_forget)
     g_zdir = 0;
     if (dp) { g_zs.npb++; if (dp->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR) g_zs.nlc++; for (int k = 0; k < nlate; k++) if (late[k]->asp & VK_IMAGE_ASPECT_DEPTH_BIT) g_zs.ncl++; }
-    if (dp) { R.dwrote = dp->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR; for (int k = 0; k < nlate; k++) if (late[k]->asp & VK_IMAGE_ASPECT_DEPTH_BIT) R.dwrote = 1; }   // PEANUTS(upstream-candidate): (ds_read_end)
+    if (dp) { R.dimg = s_im[8]; R.dwrote = dp->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR; for (int k = 0; k < nlate; k++) if (late[k]->asp & VK_IMAGE_ASPECT_DEPTH_BIT) R.dwrote = 1; }   // PEANUTS(upstream-candidate): (ds_read_end, zdir_of)
     g_rtl_pass = rtl_size(w, h); g_rtl_d = 0;
     if (g_rtl_pass && rtl_room()) {   // DM_VK_RT_LOG: the pass's targets
         char b[600]; size_t bn = 0;
@@ -2004,6 +2004,24 @@ static int depth_sampled(vka_shader *const sh[VKA_NSTAGE], const vka_dstate *d) 
 // (bar_hazard); this is the draw with none before it. Texture pool reads are not seen here (bar_hazard's rule). DM_VK_DS_READ_END=0 (live): as before. Counted in the
 // barrier statistics line (vka_rp_bar_stats)
 static int ds_read_end(void) { return VKA_ENV("DM_VK_DS_READ_END", 1); }
+// DM_VK_DEPTH_EQ_RELAX (diagnostic, live, default 0): 1 = a draw testing EQUAL tests LEQUAL, or GEQUAL when the pass's draws (else the last ones into its depth image) test
+// toward greater depth; 2 = always LEQUAL, 3 = always GEQUAL. For a colour pass testing EQUAL against a depth prepass drawn by other vertex shaders: fragments lost to depths
+// that differ in the last bit leave the target's old pixels (docs/reference/shaders.md "Position invariance across shaders"; the library's positions are Invariant, so a
+// difference would be the driver's). Ghosts that go with it on point there. The depth compare is dynamic state: no pipeline changes
+typedef struct { const void *im; int dir; } zdir_ent;
+static zdir_ent g_zd[8]; static unsigned g_zdn;   // recent depth images and the direction of their last depth test (1 toward less, 2 toward greater)
+static void zdir_note(const void *im, int dir) {
+    for (int i = 0; i < 8; i++) if (g_zd[i].im == im) { g_zd[i].dir = dir; return; }
+    g_zd[g_zdn++ & 7] = (zdir_ent){im, dir};
+}
+static int zdir_of(const void *im) { for (int i = 0; i < 8; i++) if (im && g_zd[i].im == im) return g_zd[i].dir; return 0; }
+static uint32_t eq_relaxed(void) {   // the NVN depth function an EQUAL draw is drawn with
+    static uint32_t logged = NVN_DEPTH_FUNC_EQUAL; static int nlog; int m = VKA_ENV("DM_VK_DEPTH_EQ_RELAX", 0);
+    int dir = m == 2 ? 1 : m == 3 ? 2 : g_zdir ? g_zdir : zdir_of(R.dimg);
+    uint32_t f = !m ? NVN_DEPTH_FUNC_EQUAL : dir == 2 ? NVN_DEPTH_FUNC_GEQUAL : NVN_DEPTH_FUNC_LEQUAL;
+    if (f != logged && nlog < 16) { uint64_t vka_frame(void); logged = f; nlog++; VLOG("depth: EQUAL tests drawn as %s from frame %llu (DM_VK_DEPTH_EQ_RELAX=%d, diagnostic)", f == NVN_DEPTH_FUNC_EQUAL ? "EQUAL" : f == NVN_DEPTH_FUNC_GEQUAL ? "GEQUAL" : "LEQUAL", (unsigned long long)vka_frame(), m); }
+    return f;
+}
 // PEANUTS(upstream-candidate) end
 // When inline updates are deferred in UB: a draw with raw global memory access, or whose storage, vertex, index or indirect buffer overlaps UB, or whose overlapping UBO has an uncompleted opaque GPU write, ends the pass first
 static int ub_hazard(const vka_dstate *d, vka_shader *const sh[VKA_NSTAGE], int mesh, const p_draw *dw, const p_draw_idx *di, uint32_t mdi_n, uint32_t mdi_st) {   // PEANUTS: bounded draw ranges
@@ -3041,6 +3059,7 @@ static void draw_body(vka_dstate *d, const p_set_rt *rt, int has_rt, const p_sci
     DY_SET1(dw, (uint32_t)(hd && d->ds.dt && d->ds.dw), vk.vkCmdSetDepthWriteEnable(g_cb, DY.dw));
     if (DY.dw && !d->rast_discard) R.dwrote = 1;   // PEANUTS(upstream-candidate): the pass's depth written (ds_read_end)
     uint32_t dfv = eq_relax && d->ds.df == NVN_DEPTH_FUNC_EQUAL ? NVN_DEPTH_FUNC_LEQUAL : d->ds.df;   // mesh_cut
+    if (dfv == NVN_DEPTH_FUNC_EQUAL && hd && d->ds.dt) dfv = eq_relaxed();   // PEANUTS(upstream-candidate): DM_VK_DEPTH_EQ_RELAX
     DY_SET1(dc, (uint32_t)(dfv >= 1 && dfv <= 8 ? (VkCompareOp)(dfv - 1) : VK_COMPARE_OP_ALWAYS), vk.vkCmdSetDepthCompareOp(g_cb, DY.dc));
     DY_SET1(dbt, (uint32_t)(VK_FALSE), vk.vkCmdSetDepthBoundsTestEnable(g_cb, DY.dbt));
     DY_SET1(stt, (uint32_t)(hs && d->ds.st), vk.vkCmdSetStencilTestEnable(g_cb, DY.stt));
@@ -3137,6 +3156,7 @@ static void draw_body(vka_dstate *d, const p_set_rt *rt, int has_rt, const p_sci
         int zt = (int)DY.dt, zw = (int)DY.dw, op = (int)DY.dc & 7, dir = !zt ? 0 : op == VK_COMPARE_OP_LESS || op == VK_COMPARE_OP_LESS_OR_EQUAL ? 1 : op == VK_COMPARE_OP_GREATER || op == VK_COMPARE_OP_GREATER_OR_EQUAL ? 2 : 0;
         g_zs.nd++; g_zs.nt += zt; g_zs.nw += zw; if (zt) g_zs.op[op]++;
         int flip = dir && g_zdir && dir != g_zdir; if (flip) g_zs.flips++; if (dir) g_zdir = dir;
+        if (dir) zdir_note(R.dimg, dir);   // PEANUTS(upstream-candidate): (eq_relaxed)
         if (zw && (op == VK_COMPARE_OP_ALWAYS || op == VK_COMPARE_OP_NOT_EQUAL)) g_zs.naw++;
         g_zs.ns += DY.stt != 0; g_zs.nb += DY.dbe != 0; g_zs.nrd += DY.rd != 0;
         if (g_zlog_pass && zlog_room())

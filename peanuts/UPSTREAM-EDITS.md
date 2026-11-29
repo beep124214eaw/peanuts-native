@@ -3132,3 +3132,14 @@ Tests: NDK 28.2 arm64 clang (`-O2 -Wall -D_GNU_SOURCE`) compiled `vka_shader.c` 
 | `docs/env_switches.tsv`, `docs/advanced_settings.tsv` | 1, 1 | `DM_VK_DS_READ_END` rows | `[PEANUTS(upstream-candidate)]` in the meaning |
 
 Tests: NDK 28.2 arm64 clang (`-O2 -Wall -D_GNU_SOURCE`) compiled `vka_draw.c` with 0 diagnostics (0 at `4ec9a638`); `test_env_switches.py`, `test_advanced_settings.py`, `test_android_advanced.py` pass. Not run on a device. Upstream candidate: yes.
+
+### `DM_VK_DEPTH_EQ_RELAX`: an A/B for depth `EQUAL` against a prepass of other shaders (2026-11-29)
+
+There was no way to test whether a colour pass that tests `EQUAL` against a depth prepass drawn by other vertex shaders loses fragments to depths that differ in the last bit, except the `mesh_prepass_cut` profile rows (`eq_relax`). The library already marks every vertex and geometry stage's position `Invariant` (Ryujinx `Declarations.cs`, with the chain's relaxed precision; Metroid Prime 4's library has 129,992 vertex and 19 geometry entries, all decorated), so a difference would be the driver's. `DM_VK_DEPTH_EQ_RELAX` (diagnostic, live, default 0) draws an `EQUAL` test as `LEQUAL`, or as `GEQUAL` when the pass's draws test toward greater depth. Without such draws in the pass, it uses the last depth tests into the same depth image (`zdir_note` / `zdir_of`, 8 recent images). `2` / `3` force `LEQUAL` / `GEQUAL`. The compare op is dynamic state, so no pipeline key or prewarm record changes. The first changes are logged (`depth: EQUAL tests drawn as ... (DM_VK_DEPTH_EQ_RELAX=...)`, up to 16).
+
+| File | Hunks | Change | Marker |
+|---|---|---|---|
+| `dm/gfx/vk_android/vka_draw.c` | 5 | `R.dimg`, `zdir_note` / `zdir_of` / `eq_relaxed()` (inside the `ds_read_end` span), the relaxed compare in `draw_body`, the direction noted in the depth-statistics block | `// PEANUTS(upstream-candidate)` |
+| `docs/env_switches.tsv`, `docs/advanced_settings.tsv` | 1, 1 | `DM_VK_DEPTH_EQ_RELAX` rows | `[PEANUTS(upstream-candidate)]` in the meaning |
+
+Tests: NDK 28.2 arm64 clang (`-O2 -Wall -D_GNU_SOURCE`) compiled `vka_draw.c` with 0 diagnostics; `test_env_switches.py`, `test_advanced_settings.py`, `test_android_advanced.py` pass. Default off: no change unless set. Not run on a device. Upstream candidate: yes (diagnostic).
