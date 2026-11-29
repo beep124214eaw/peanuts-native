@@ -2000,7 +2000,7 @@ static int depth_sampled(vka_shader *const sh[VKA_NSTAGE], const vka_dstate *d) 
 // PEANUTS(upstream-candidate) begin: a draw that samples its pass's depth attachment after the pass wrote that depth (a depth clear at its begin or inside it, an earlier
 // draw writing depth) ends the pass first, as a sampling draw after a SET_RT of the same targets does. Vulkan allows sampling an attachment the pass wrote only with the
 // feedback loop announced, which the draw announces only when it writes depth itself; a tiling driver (Turnip) samples the image in memory, which still holds the depth from
-// before the pass while the pass's own is in tile memory, and Qualcomm's driver has no feedback loop extension at all. A game barrier between them ended the pass already
+// before the pass while the pass's own is in tile memory, and a driver without the feedback loop extension (Qualcomm's 891.14) has no way to say it. A game barrier between them ended the pass already
 // (bar_hazard); this is the draw with none before it. Texture pool reads are not seen here (bar_hazard's rule). DM_VK_DS_READ_END=0 (live): as before. Counted in the
 // barrier statistics line (vka_rp_bar_stats)
 static int ds_read_end(void) { return VKA_ENV("DM_VK_DS_READ_END", 1); }
