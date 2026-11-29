@@ -3111,3 +3111,13 @@ On-device re-test of Round 1 (`15,266` frames / 4.5 min on Adreno 840 Turnip Gen
 | `dm/games/010019A01E2F2000/README.md` | 2 | Round 1 on-device metrics, Round 2 fixes, and `vk_prewarm.bin` seed | inside Peanuts-owned profile note |
 
 Tests: NDK 28.2 arm64 clang (`-O2 -Wall -D_GNU_SOURCE`) compiled all 9 touched `.c` files with 0 warnings on added/modified lines; real MP4 SPIR-V validated 12/12 PASS via `spirv-val --target-env vulkan1.3` (`21cc62a611f98826`, `767b6c397c983eab`, all 10 GS TF shaders, plus `vka_d24s8_spv.h` on `vulkan1.1`); no shader-chain file touched. Upstream candidate: yes for all 13 `dm/gfx/vk_android/*` files.
+
+### Texture pool reads: a refused early-tests twin falls back to the late module (2026-11-29)
+
+`csm_pfb` (`vka_shader.c`) gives a pixel module that gets `EarlyFragmentTests` a twin without them, which `vka_shader_pfb_pick` hands to alpha-to-coverage pipelines and to alpha-test pipelines of a module whose only discard is the alpha test. When there was no twin, the module was meant to be made again without the mode and serve every pipeline. The test for that was `lm || !l`: a twin module the driver refused (`vkCreateShaderModule` failed, `lm` reset to null) has its words made (`l` set), so the test was false and the early module stayed for every pipeline, alpha-to-coverage and alpha-test ones included (a discarded or masked fragment would still write depth). The fallback is now decided by whether the twin was stored (`reg`). `g_pfb_early` counts a module once its twin is stored, so the `texture pool reads:` line's `pixel modules with early depth tests and a twin without` count stays exact, and the first 8 fallbacks are logged with their cause (`texture pool reads: a pixel module's twin without early depth tests was not made (...)`). Found by the Metroid Prime 4 Round 3 early-tests audit; no case seen in a log, as the failure needs the driver to refuse the second module.
+
+| File | Hunks | Change | Marker |
+|---|---|---|---|
+| `dm/gfx/vk_android/vka_shader.c` | 1 | `csm_pfb`: `reg` decides the fallback, `g_pfb_early` counted on registration, fallback log | `// PEANUTS(upstream-candidate)` |
+
+Tests: NDK 28.2 arm64 clang (`-O2 -Wall -D_GNU_SOURCE`) compiled `vka_shader.c` with 0 diagnostics (0 at `4ec9a638`). Not run on a device; the default path (twin made and stored) is unchanged. Upstream candidate: yes.
