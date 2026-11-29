@@ -3111,3 +3111,27 @@ On-device re-test of Round 1 (`15,266` frames / 4.5 min on Adreno 840 Turnip Gen
 | `dm/games/010019A01E2F2000/README.md` | 2 | Round 1 on-device metrics, Round 2 fixes, and `vk_prewarm.bin` seed | inside Peanuts-owned profile note |
 
 Tests: NDK 28.2 arm64 clang (`-O2 -Wall -D_GNU_SOURCE`) compiled all 9 touched `.c` files with 0 warnings on added/modified lines; real MP4 SPIR-V validated 12/12 PASS via `spirv-val --target-env vulkan1.3` (`21cc62a611f98826`, `767b6c397c983eab`, all 10 GS TF shaders, plus `vka_d24s8_spv.h` on `vulkan1.1`); no shader-chain file touched. Upstream candidate: yes for all 13 `dm/gfx/vk_android/*` files.
+
+### Metroid Prime 4: Beyond (`010019A01E2F2000`): 808-key prewarm reseed (2026-11-28)
+
+The Round 2 re-test (`489/489` seed keys loaded, `0` skipped draws through frame 4,500) then streamed the open world and made `1,055` graphics pipelines, skipping `3,933` draws waiting for async pipelines (`149` queued, deepest queue `27`, longest wait `650 ms`, `+2,010` at f8100–8400; 1 background compile at once). The run's `vk_pipelines.keys` grew to `808` vertex keys, a superset of the seed's `489`, with the same key layout as this host (`3710792d`, recomputed from `vka_gkey.h` at this commit). Reseeded with `dm/tools/vk_prewarm.py seed 010019A01E2F2000 <vk_pipelines.keys>` (byte-identical to the device list).
+
+| File | Hunks | Change | Marker |
+|---|---|---|---|
+| `dm/games/010019A01E2F2000/vk_prewarm.bin` | binary | 489 → 808 Turnip vertex pipeline keys (layout `3710792d`, 213,336 B) | allow-listed in `peanuts/upstream-unmarked.txt` (entry updated) |
+| `dm/games/010019A01E2F2000/README.md` | 2 | status line and the prewarm seed entry | inside Peanuts-owned profile note |
+
+Tests: `vk_prewarm.py show` on the new seed: 808 keys (808 vertex), key size 992, layout `3710792d`, 213,336 bytes; `dm/tools/tests/test_vk_prewarm.py` passes. No C file touched.
+
+### Metroid Prime 4: Beyond (`010019A01E2F2000`): async-PSO skips no longer leave stale silhouettes (2026-11-28)
+
+With `DM_VK_PSO_ASYNC` on, a draw whose pipeline a background thread is still making was skipped. Metroid Prime 4's opaque passes load their colour targets with no clear (`main+0x334400` skips it), so a skipped opaque draw left the last frame's pixels inside its outline until the pipeline arrived: the Round 2 Turnip re-test skipped `3,933` draws for up to `650 ms` (`149` queued, deepest queue `27`, 1 background compile at once). GPL already links a missed pipeline on the frame path when its shader parts are cached (`230` linked); the skipped draws were the misses whose vertex or fragment library still had to be compiled (~40 ms each), so no cheaper fallback exists. The fix adds a third reason a draw is not skipped, `VKPS_STALE`: the draw writes a colour attachment (a non-zero write mask) or depth (a depth attachment with test and write on). Its pipeline is made on the frame path through `vka_gfx_pipeline_now` within a budget (`stale_ok`). The replay thread banks half of wall time, at most 100 ms, and spends what these builds take, including a wait at the compile gate. A burst therefore stutters (at most ~100 ms plus one compile, then at most half of frame time) instead of freezing silhouettes. Past the budget (`g_st_over`), or for a pipeline whose predicted cost (`as_cost`) exceeds 144 KiB (a `.heavy` shader or large stages: `g_st_costly`), the draw is skipped as before. This doesn't rely on prewarm, which "Play anyway" cut short at `257/808` keys on the Qualcomm 891.14 run. Draw-time state has no record of the pass's load ops, so the rule applies to any game's target-writing draws, bounded by the same budget. There is no new switch (as with `vkps_why`); `DM_VK_PSO_ASYNC=0` still makes every pipeline on the frame path. The `[nvn] pipelines` line adds `drawn fast-linked N` (`g_hy_draws`) after `draws skipped waiting`, and `+ N writing a target (N draws over budget, N costly)` to the not-skipped counts.
+
+| File | Hunks | Change | Marker |
+|---|---|---|---|
+| `dm/gfx/vk_android/vka_pso.c` | 4 | `stale_ok()` budget and cost cap, `VKPS_STALE` in `vka_gfx_pipeline_now()` (clears `g_last_pending` once made or refused), `g_sp_n[3]`, `g_st_over` / `g_st_costly`, async line counters | `// PEANUTS(upstream-candidate)` (inside the existing `PEANUTS begin`/`end` span of `vka_gfx_pipeline_now`) |
+| `dm/gfx/vk_android/vka_draw.c` | 1 | `draw_body` PSO-skip section: a pending draw that writes a colour attachment or depth asks for `VKPS_STALE`; `warm` stays set when it is still pending | `// PEANUTS(upstream-candidate)` (inside the existing `PEANUTS begin`/`end` span) |
+| `dm/gfx/vk_android/vka_psosync.h` | 2 | `VKPS_STALE = 3` and its `vkps_name()`; `vkps_why()` unchanged | `// PEANUTS(upstream-candidate)` |
+| `dm/games/010019A01E2F2000/README.md` | 1 | the fix and the new counters | inside Peanuts-owned profile note |
+
+Tests: NDK 28.2 arm64 clang (`-O2 -Wall -D_GNU_SOURCE`) compiled `vka_pso.c` and `vka_draw.c` with 0 warnings on added/modified lines (the 1 warning in `vka_pso.c` is the pre-existing `-Wbitwise-conditional-parentheses` in `prec_hash`); `dm/host/tests/t_android_psosync.c` passes `-fsyntax-only -Wall -Werror` against the changed header (not run: no Linux host here); `dm/tools/tests/test_env_switches.py` and `test_vk_prewarm.py` pass. Not run on a device. Upstream candidate: yes for the 3 `dm/gfx/vk_android/*` files.
