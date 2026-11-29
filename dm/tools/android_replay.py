@@ -9,14 +9,17 @@
 
 The phone is shared: hold the lock folder while running (android/HANDOFF.md). The replayer touches nothing of the app: it runs as the shell user from /data/local/tmp/nxreplay,
 reads the capture and the pack's shader library from /sdcard, keeps its own pipeline cache there (seeded once from the app's), and writes PNGs beside the capture."""
-import argparse, os, shlex, subprocess, sys
+import argparse, os, shlex, shutil, subprocess, sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-SDK = os.path.expanduser('~/Library/Android/sdk')
+# PEANUTS(upstream-candidate): another host's SDK and CMake (ANDROID_HOME / ANDROID_SDK_ROOT, NXREPLAY_CMAKE: the folder of cmake and ninja), .exe on Windows, and another
+# app's captures folder (NXREPLAY_CAPTURES, {game} replaced: a per-title test app keeps them under /sdcard/Android/data/<package>/files/captures)
+SDK = os.environ.get('ANDROID_HOME') or os.environ.get('ANDROID_SDK_ROOT') or os.path.expanduser('~/Library/Android/sdk')
 NDK = os.path.join(SDK, 'ndk', '28.2.13676358')
-CMAKE = os.path.join(SDK, 'cmake', '3.31.5', 'bin')
+CMAKE = os.environ.get('NXREPLAY_CMAKE') or os.path.join(SDK, 'cmake', '3.31.5', 'bin')
+EXE = '.exe' if os.name == 'nt' else ''
 PHONE_DIR = '/data/local/tmp/nxreplay'
-CAPTURES = '/sdcard/Switch2/{game}-work/captures'
+CAPTURES = os.environ.get('NXREPLAY_CAPTURES') or '/sdcard/Switch2/{game}-work/captures'
 
 
 def sh(cmd, **kw):
@@ -26,10 +29,10 @@ def sh(cmd, **kw):
 
 def build(a):
     if not os.path.exists(os.path.join(a.build, 'build.ninja')):
-        sh([os.path.join(CMAKE, 'cmake'), '-S', os.path.join(ROOT, 'android', 'host'), '-B', a.build, '-G', 'Ninja', '-DCMAKE_MAKE_PROGRAM=' + os.path.join(CMAKE, 'ninja'),
+        sh([os.path.join(CMAKE, 'cmake' + EXE), '-S', os.path.join(ROOT, 'android', 'host'), '-B', a.build, '-G', 'Ninja', '-DCMAKE_MAKE_PROGRAM=' + os.path.join(CMAKE, 'ninja' + EXE),   # PEANUTS(upstream-candidate): EXE
             '-DCMAKE_TOOLCHAIN_FILE=' + os.path.join(NDK, 'build', 'cmake', 'android.toolchain.cmake'), '-DANDROID_ABI=arm64-v8a', '-DANDROID_PLATFORM=33',
             '-DGAME=' + a.game, '-DCMAKE_BUILD_TYPE=Release', '-DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON'], check=True)
-    sh(['nice', os.path.join(CMAKE, 'cmake'), '--build', a.build, '--target', 'nxreplay', '-j6'], check=True)
+    sh((['nice'] if shutil.which('nice') else []) + [os.path.join(CMAKE, 'cmake' + EXE), '--build', a.build, '--target', 'nxreplay', '-j6'], check=True)   # PEANUTS(upstream-candidate): no nice on Windows
 
 
 def adb(a, *args, **kw):

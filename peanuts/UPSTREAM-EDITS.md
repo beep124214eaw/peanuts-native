@@ -3188,3 +3188,13 @@ Tests: NDK 28.2 arm64 clang (`-O2 -Wall -D_GNU_SOURCE`) compiled `vka_tex.c` wit
 | `docs/env_switches.tsv` | 1 | `DM_NVN_CAPTURE` row: the Android `@<seconds>` form and the live switch | `[PEANUTS(upstream-candidate)]` in the meaning |
 
 Tests: NDK 28.2 arm64 clang (`-O2 -Wall -D_GNU_SOURCE`) compiled `vka_capture.c` with 0 diagnostics (0 at the parent); `test_env_switches.py`, `test_lint_c.py` pass. No host test (the capture needs the Vulkan replay). Not run on a device yet. Upstream candidate: yes (diagnostic).
+
+### `android_replay.py` on another host and for another app (2026-11-29)
+
+`dm/tools/android_replay.py` assumed a Mac: the SDK in `~/Library/Android/sdk`, CMake 3.31.5 in it, `nice`, and the release test app's captures folder `/sdcard/Switch2/<game>-work/captures`. It now takes the SDK from `ANDROID_HOME` / `ANDROID_SDK_ROOT`, the folder of `cmake` and `ninja` from `NXREPLAY_CMAKE`, adds `.exe` on Windows, runs without `nice` where there is none, and takes the captures folder from `NXREPLAY_CAPTURES` (`{game}` replaced) for a per-title test app, whose files are under `/sdcard/Android/data/<package>/files`. Unset, every default is as before.
+
+| File | Hunks | Change | Marker |
+|---|---|---|---|
+| `dm/tools/android_replay.py` | 3 | the environment overrides, `EXE`, `nice` only when present | `# PEANUTS(upstream-candidate)` |
+
+Tests: `test_lint_python.py` passes; `android_replay.py --help` runs; `build` ran on Windows (NDK 28.2, CMake 3.31.1 from the SDK). The ruff/pyright ratchet (`lint_python.py`) was not run: ruff is not installed on this host. Upstream candidate: yes.
