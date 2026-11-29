@@ -6,6 +6,9 @@
 // follow their storage (tracked) are made again from the pools at replay. Each capture step waits for the GPU first; that changes the frame's timing, not what it renders.
 //   DM_NVN_CAPTURE=<frame>:1:<path>      the frame-th present (counted from the first, as DM_NVN_SHOT counts them)
 //   DM_NVN_CAPTURE=@<seconds>:1:<path>   the first frame that starts after that many seconds of the host's run (scripted runs on the phone, whose frame rate varies)
+// Set live (PEANUTS(upstream-candidate): a control line "env DM_NVN_CAPTURE=<value>", vka_ctl.c): read again at the next present once no capture is pending, and armed when
+// it differs from the value last armed: <frame> then counts from that present (1:1:<path> = the next frame), @<seconds> as at start (the next frame once the run is that old).
+// One capture per value: another takes another value (a new path), or the switch cleared ("env DM_NVN_CAPTURE=") and set again. The value at start is read as before
 // The path's folder is made when missing. A capture is game data: it stays on the phone or in the game's work folder, never in the repository
 #if defined(__ANDROID__)
 #include "vka_capture.h"
@@ -230,18 +233,28 @@ static treg_seen *g_cap_treg0; static int g_cap_ntreg0; static samp_par *g_cap_s
 static char g_cap_where[96]; static const uint8_t *g_cap_where_base, *g_cap_orig;
 #define CAP_WHERE(base, ...) (snprintf(g_cap_where, sizeof g_cap_where, __VA_ARGS__), g_cap_where_base = (const uint8_t *)(base))
 
-static int nvn_cap_enabled(void) {
-    if (g_cap_frame >= 0) return (g_cap_frame > 0 || g_cap_at_s > 0) && !g_cap_done;
-    g_cap_frame = 0;
-    const char *e = getenv("DM_NVN_CAPTURE"); int f = 0, n = 0, used = 0; double s = 0;
-    if (!e || !*e) return 0;
+static char g_cap_spec[256];   // PEANUTS(upstream-candidate): the value last armed (at start or live); a change of another switch does not arm it again
+static void cap_reset(void);
+static int cap_parse(const char *e, int live) {   // PEANUTS(upstream-candidate): nvn_cap_enabled's parse, also for a value set live (live: the last capture's state reset first)
+    int f = 0, n = 0, used = 0; double s = 0;
     if (e[0] == '@') { if (sscanf(e + 1, "%lf:%d:%n", &s, &n, &used) >= 2 && used && s > 0) used++; else used = 0; }
     else if (sscanf(e, "%d:%d:%n", &f, &n, &used) < 2 || f < 1) used = 0;
     if (!used || !e[used]) { CRED("%s: expected <frame>:1:<path> or @<seconds>:1:<path>; capture off", e); return 0; }
     if (n != 1) CRED("%d frames asked, one is captured", n);
+    if (live) cap_reset();   // PEANUTS(upstream-candidate)
     strlcpy(g_cap_path, e + used, sizeof g_cap_path); g_cap_frame = f; g_cap_at_s = s;
-    if (f) CLOG("capturing frame %d into %s", f, g_cap_path); else CLOG("capturing the first frame after %.1f s into %s", s, g_cap_path);
+    if (live && f) CLOG("armed live at frame %llu (%s): capturing frame %d counted from here (1 = the next one) into %s", (unsigned long long)vka_frame(), e, f, g_cap_path);
+    else if (live) CLOG("armed live at frame %llu (%s): capturing the first frame after %.1f s of the run (%.1f s now) into %s", (unsigned long long)vka_frame(), e, s, (now_ns() - g_t0_ns) / 1e9, g_cap_path);
+    else if (f) CLOG("capturing frame %d into %s", f, g_cap_path); else CLOG("capturing the first frame after %.1f s into %s", s, g_cap_path);
     return 1;
+}
+static int nvn_cap_enabled(void) {
+    if (g_cap_frame >= 0) return (g_cap_frame > 0 || g_cap_at_s > 0) && !g_cap_done;
+    g_cap_frame = 0;
+    const char *e = getenv("DM_NVN_CAPTURE");
+    if (!e || !*e) return 0;
+    strlcpy(g_cap_spec, e, sizeof g_cap_spec);   // PEANUTS(upstream-candidate)
+    return cap_parse(e, 0);
 }
 static uint64_t cap_hash_block(const uint8_t *p, size_t n) {
     uint64_t h = 0x9E3779B97F4A7C15ull ^ n, v; size_t i = 0;
@@ -555,6 +568,29 @@ static void mkdir_p(const char *path) {   // the capture's folder
     for (char *p = d + 1; *p; p++) if (*p == '/') { *p = 0; mkdir(d, 0777); *p = '/'; }
     mkdir(d, 0777);
 }
+// PEANUTS(upstream-candidate): DM_NVN_CAPTURE set live. A capture after another starts from nothing, as the first did: every region, object and registry entry is written again
+static void cap_reset(void) {
+    for (uint32_t i = 0; i < g_cap_nreg; i++) free(g_cap_reg[i].hash);
+    free(g_cap_reg); free(g_cap_rid); g_cap_reg = NULL; g_cap_rid = NULL; g_cap_nreg = g_cap_nrid = 0;
+    nvn_hmap *m[] = {&g_cap_tex, &g_cap_prog, &g_cap_dpol, &g_cap_sync, &g_cap_pool, &g_cap_seg, &g_cap_read, &g_cap_img};
+    for (size_t i = 0; i < sizeof m / sizeof *m; i++) nvn_hm_clear(m[i], NULL);
+    g_cap_ntex = g_cap_nprog = g_cap_ndpol = g_cap_nsync = g_cap_npool = g_cap_nseg = 0;
+    g_cap_tobj.n = g_cap_pobj.n = g_cap_progb.n = g_cap_dpolb.n = g_cap_kind.n = 0;
+    if (g_cap_ntreg0) memset(g_cap_treg0, 0, (size_t)g_cap_ntreg0 * sizeof *g_cap_treg0);
+    if (g_cap_nsreg0) memset(g_cap_sreg0_ok, 0, (size_t)g_cap_nsreg0);
+    g_cap_active = g_cap_done = g_cap_failed = g_cap_no_read = 0; g_cap_submit = g_cap_cur_submit = 0; g_cap_presents = 0;
+    g_cap_gone = g_cap_nostore = g_cap_ns = g_cap_unmapped = g_cap_segs = g_cap_tex_bytes = g_cap_tex_n = g_cap_tex_skip = 0;
+}
+// At a present (the frame boundary) while no capture is pending: the switch read again after a live change (vka_env_gen), and armed when its value is new. 1 = armed now
+static int cap_live(void) {   // PEANUTS(upstream-candidate)
+    static uint32_t gen; uint32_t g = atomic_load_explicit(&vka_env_gen, memory_order_relaxed); char v[sizeof g_cap_spec];
+    if (g == gen) return 0;
+    gen = g;
+    if (!vka_env_str("DM_NVN_CAPTURE", v, sizeof v)) { g_cap_spec[0] = 0; return 0; }   // cleared: the same value set again arms again
+    if (!strcmp(v, g_cap_spec)) return 0;
+    strlcpy(g_cap_spec, v, sizeof g_cap_spec);   // a bad value is not read again either
+    return cap_parse(v, 1);
+}
 
 // Hook: nvnQueueSubmitCommands, under the submit lock, before the submission is replayed
 void nvn_cap_submit(int n, const uint64_t *h) {
@@ -587,7 +623,7 @@ void nvn_cap_submit(int n, const uint64_t *h) {
 
 // Hook: nvnQueuePresentTexture, before the present is queued
 void nvn_cap_present(const tex_t *t, const int crop[4]) {
-    if (!nvn_cap_enabled()) return;
+    if (!nvn_cap_enabled() && (!cap_live() || g_cap_frame)) return;   // PEANUTS(upstream-candidate): armed live here, <frame> counts from this present; @seconds chooses below
     g_cap_presents++;
     if (!g_cap_frame) {   // @seconds: the next frame is the one
         if ((now_ns() - g_t0_ns) / 1e9 >= g_cap_at_s) { g_cap_frame = (int)g_cap_presents + 1; CLOG("%.1f s: capturing frame %d (the next one)", (now_ns() - g_t0_ns) / 1e9, g_cap_frame); }
