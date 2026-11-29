@@ -3121,3 +3121,14 @@ Tests: NDK 28.2 arm64 clang (`-O2 -Wall -D_GNU_SOURCE`) compiled all 9 touched `
 | `dm/gfx/vk_android/vka_shader.c` | 1 | `csm_pfb`: `reg` decides the fallback, `g_pfb_early` counted on registration, fallback log | `// PEANUTS(upstream-candidate)` |
 
 Tests: NDK 28.2 arm64 clang (`-O2 -Wall -D_GNU_SOURCE`) compiled `vka_shader.c` with 0 diagnostics (0 at `4ec9a638`). Not run on a device; the default path (twin made and stored) is unchanged. Upstream candidate: yes.
+
+### A draw sampling depth its pass already wrote ends the pass first (2026-11-29)
+
+`draw_body` ended an open pass before a draw that samples the pass's depth attachment only after a `SET_RT` of the same targets (`R.rt_cont`), or after a game barrier kept inside the pass (`bar_hazard`), and before a depth write after such a sample (`R.dread`). A draw that samples the depth after the pass itself wrote it (a depth clear as the load op or inside the pass, an earlier draw with depth writes on), with no barrier or `SET_RT` between, stayed in the pass. The feedback loop is announced only for a draw that also writes depth (`fbl_seen` and `DY.dw`), so this draw sampled an attachment the pass had written without it, which Vulkan does not allow. Turnip in tile memory then samples the image in memory, which still holds the depth from before the pass; Qualcomm's driver has no feedback-loop extension. `R.dwrote` now records a depth write in the open pass (`rp_begin`: depth `loadOp` `CLEAR` or a late depth clear; `vka_rp_clear` inside the pass; `DY.dw` at a draw), and such a sampling draw ends the pass, so it opens a new one with `LOAD` after the pass-end barrier. `DM_VK_DS_READ_END=0` (live) restores the old rule. The barrier statistics line adds `; N passes ended at a draw sampling the depth its pass wrote (DM_VK_DS_READ_END)` per frame, and is also printed when only that count moved. Texture-pool reads are still seen only by `bar_hazard`. Found in the Metroid Prime 4 Round 3 depth audit: three fragment shaders there sample their pass's 1436x808 depth while writing it (announced). How often the read-only case happens there is not logged in the Round 2 runs; the new counter shows it.
+
+| File | Hunks | Change | Marker |
+|---|---|---|---|
+| `dm/gfx/vk_android/vka_draw.c` | 10 | `R.dwrote`, `g_dsr_end`, `ds_read_end()`, set in `rp_begin` / `vka_rp_clear` / after `DY.dw`, the pass end in the depth-sampling block of `draw_body`, `vka_rp_bar_stats` count | `// PEANUTS(upstream-candidate)` (helper in its own `PEANUTS(upstream-candidate) begin`/`end` span) |
+| `docs/env_switches.tsv`, `docs/advanced_settings.tsv` | 1, 1 | `DM_VK_DS_READ_END` rows | `[PEANUTS(upstream-candidate)]` in the meaning |
+
+Tests: NDK 28.2 arm64 clang (`-O2 -Wall -D_GNU_SOURCE`) compiled `vka_draw.c` with 0 diagnostics (0 at `4ec9a638`); `test_env_switches.py`, `test_advanced_settings.py`, `test_android_advanced.py` pass. Not run on a device. Upstream candidate: yes.
