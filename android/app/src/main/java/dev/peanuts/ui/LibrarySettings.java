@@ -37,7 +37,7 @@ public final class LibrarySettings {
     public static final int REQ_MOD_FOLDER = 69, REQ_MOD_ZIP = 70;
     private static final Handler UI = new Handler(Looper.getMainLooper());
     private static String fontsState;   // "Reading the firmware…" and what came of it, while the rows show
-    private static PUi.Setting keysRow, fontsRow, directNspRow, companionsRow, themeRow, hapticsRow, motionRow, soundsRow, swapRow, tvRow, tvCompanionRow, besideRow, bottomRow, gamesRow, smoothRow, devRow, homeViewRow;
+    private static PUi.Setting keysRow, fontsRow, directNspRow, companionsRow, themeRow, hapticsRow, motionRow, soundsRow, swapRow, tvRow, tvCompanionRow, besideRow, bottomRow, gamesRow, smoothRow, mixAudioRow, devRow, homeViewRow;
     private static Activity rowsOf;
 
     private LibrarySettings() {}
@@ -204,10 +204,14 @@ public final class LibrarySettings {
         smoothPart(a, smoothBox, new PUi.Setting(a, "", "Graphics driver notice", null), dev.peanuts.smooth.SmoothItems.SKIP);
         // Play with other apps' sound (#819; SettingsSections puts the row under App › Extras): off, a game asks for the audio focus as before; on, it plays beside
         // a video in picture-in-picture or music, and only a phone call interrupts its sound (GameActivity.hostSetup, AudioFocus). From the next game start
-        PUi.Setting mixAudio = new PUi.Setting(a, "", "Play with other apps' sound", null).value("Music or a video keeps playing beside the game")
-                .toggle(a, PeanutsPrefs.mixAudio(a), (b, on) -> { Feel.toggled(b, on); PeanutsPrefs.mixAudio(a, on); });
-        mixAudio.view.setOnClickListener(v -> mixAudio.toggle.toggle());
-        card.addView(mixAudio.view);
+        mixAudioRow = new PUi.Setting(a, "", "Play with other apps' sound", null)
+                .toggle(a, PeanutsPrefs.mixAudio(a), (b, on) -> {
+                    Feel.toggled(b, on);
+                    PeanutsPrefs.mixAudio(a, on);
+                    refreshRows();
+                });
+        mixAudioRow.view.setOnClickListener(v -> mixAudioRow.toggle.toggle());
+        card.addView(mixAudioRow.view);
         // Developer view (dev.peanuts.smooth.DevView; under Developer › Testing): the testers' toasts and the in-game menu's tool words, or neither
         devRow = new PUi.Setting(a, "", "Developer view", null)
                 .toggle(a, dev.peanuts.smooth.DevView.on(a), (b, on) -> { Feel.toggled(b, on); dev.peanuts.smooth.DevView.on(a, on); refreshRows(); });
@@ -272,6 +276,9 @@ public final class LibrarySettings {
             smoothRow.value(dev.peanuts.smooth.SmoothItems.rowLine(on, dev.peanuts.smooth.Smooth.picked(a)));
             if (smoothBox != null) smoothBox.setVisibility(on ? android.view.View.VISIBLE : android.view.View.GONE);   // the page grows under the switch while it is on
         }
+        if (mixAudioRow != null) mixAudioRow.value(PeanutsPrefs.mixAudio(a)
+                ? "On: music or a video keeps playing beside the game."
+                : "Off: starting a game pauses music or a video.");
         if (devRow != null) devRow.value(dev.peanuts.smooth.DevView.on(a) ? "On: messages for testers and the in-game menu's tool words show. Tap to turn them off."
                 : "Off: no messages for testers, and the in-game menu in plain words. The log keeps them. Tap to show them.");
         if (swapRow != null) swapRow.value(PeanutsPrefs.swapScreens(a)
