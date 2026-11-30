@@ -1158,6 +1158,11 @@ static int pw_save(void) {   // the saver thread or a forced save: the list when
     free(out);
     return ok ? (int)n : -1;
 }
+static int pw_vin_covered(const vka_gkey *k, const vka_shader *vs) {   // PEANUTS(upstream-candidate): a static vertex input with every location the vertex shader reads (vin_scan)
+    if (!vs || !vs->vin_fix) return 1;
+    for (uint32_t l = 0; l < 32; l++) if ((vs->vin_mask >> l & 1) && !k->va[l].used) return 0;
+    return 1;
+}
 static void pw_mark_bad(size_t off) {   // the record at off of the loaded list: dropped at the next save (the loaded records are the first ones of g_pw_buf, in the same order)
     pthread_mutex_lock(&g_pw_mu);
     if (off + sizeof(pwrec) <= g_pw_len) { g_pw_buf[off + offsetof(pwrec, bad)] = 1; g_pw_dirty = 1; }
@@ -1278,6 +1283,11 @@ static void *pw_main(void *a) {
                 // PEANUTS: count this as dropped on this driver, and keep the other vertex-input mode's key on disk.
                 bad = 1;
                 atomic_fetch_add(&g_pw_bad, 1);
+            } else if (k.vin_static && !pw_vin_covered(&k, sh[0])) {
+                // PEANUTS(upstream-candidate): a record of a host that described only the library entry's vin_mask (vka_shader.c vin_scan): its static vertex input misses
+                // an input array's other locations, a pipeline no draw asks for any more: dropped from the list
+                bad = 1;
+                atomic_fetch_add(&g_pw_bad, 1); pw_mark_bad(offs[i]);
             } else {
                 gkey_full fk; memset(&fk, 0, sizeof fk); memcpy(fk.sh, sh, sizeof fk.sh); fk.layout = lay.layout; fk.k = k;
                 size_t len = k.vin_static ? sizeof fk : offsetof(gkey_full, k.va);

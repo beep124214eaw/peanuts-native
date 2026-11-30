@@ -5,6 +5,14 @@
 // The vertex module w (nw words) with the vec4 float Input variables at the locations of umask retyped as uvec4 and those of smask as ivec4, every load of them bit-cast back
 // to float: the shader then sees the integer register bits Maxwell's fetch gives an integer format. A malloc'd copy (*out_nw words), or NULL with the reason in err
 uint32_t *vka_spv_vin_retype(const uint32_t *w, size_t nw, uint32_t umask, uint32_t smask, size_t *out_nw, char *err, size_t errn);
+// PEANUTS(upstream-candidate) begin: vertex input arrays (vka_spvpatch.c). The locations the vertex entry point's Input variables at a Location occupy, an array of 32-bit
+// scalars or vectors one location an element (any other shape its first location only); *types the DMSH_VK_TYPE_* of each (2 bits a location). 0 when it has none
+uint32_t vka_spv_vin_locations(const uint32_t *w, size_t nw, uint64_t *types);
+// The vertex module with each Input array of vec4 float that covers a location of locs made one vec4 Input variable an element (Location the array's plus the element),
+// copied into a Private array of the same type at the start of the entry point's function, every access chain into the array or load of it reading that copy:
+// malloc'd (*out_nw words), NULL with the reason in err when no array covers locs or one is used otherwise
+uint32_t *vka_spv_vin_split(const uint32_t *w, size_t nw, uint32_t locs, size_t *out_nw, char *err, size_t errn);
+// PEANUTS end
 // Subgroup operations and built-ins rewritten as subgroups of one invocation, for a stage the device runs none in (vka_spvpatch.c). A malloc'd copy (*out_nw words,
 // *changed = 1), NULL with err empty when the module has none, NULL with the reason in err when it cannot be rewritten
 uint32_t *vka_spv_subgroup_single(const uint32_t *w, size_t nw, size_t *out_nw, int *changed, char *err, size_t errn);

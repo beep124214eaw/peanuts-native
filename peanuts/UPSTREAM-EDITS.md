@@ -3198,3 +3198,18 @@ Tests: NDK 28.2 arm64 clang (`-O2 -Wall -D_GNU_SOURCE`) compiled `vka_capture.c`
 | `dm/tools/android_replay.py` | 3 | the environment overrides, `EXE`, `nice` only when present | `# PEANUTS(upstream-candidate)` |
 
 Tests: `test_lint_python.py` passes; `android_replay.py --help` runs; `build` ran on Windows (NDK 28.2, CMake 3.31.1 from the SDK). The ruff/pyright ratchet (`lint_python.py`) was not run: ruff is not installed on this host. Upstream candidate: yes.
+
+### Vertex input arrays bound at every location they occupy (2026-11-30)
+
+The translator can declare a vertex shader's inputs as one Input array of `vec4` at a Location (Metroid Prime 4: `vec4[16]` at Location 0, read by constant and computed element indexes, its instance matrix rows at elements 9-11). The Vulkan library's reflection (`vk_android_spv.py` `Module.io`) takes one location per variable, so the entry's `vin_mask` holds the array's first location alone and `vin_build` described no attribute for the rest: those draws drew nothing, and on Turnip the scene before showed through as pale ghosts of cliffs and doors. The replay now reads a vertex module's input locations itself when the shader is made (`vka_spv_vin_locations`, `vka_shader.c` `vin_scan`) and binds every location an array occupies; the entry's metadata stays as built (the capture's interface hash reads it). An element an integer format feeds is retyped after `vka_spv_vin_split` makes the array single `vec4` inputs copied into a Private array at the entry point. Prewarm drops static vertex input records that miss the added locations. `DM_VK_VIN_ARRAYS=0` keeps the entry's mask (A/B). Libraries keep the short mask until the reflection is fixed in the Vulkan chain (upstream draft #924 expands the locations at build).
+
+| File | Hunks | Change | Marker |
+|---|---|---|---|
+| `dm/gfx/vk_android/vka_spvpatch.c`, `.h` | 4, 1 | `vka_spv_vin_locations`, `vka_spv_vin_split` (`va_*` helpers); `vka_spv_vin_retype` splits arrays first (`vin_retype_split`) | `// PEANUTS(upstream-candidate)` |
+| `dm/gfx/vk_android/vka_shader.c`, `vka.h` | 4, 1 | `vin_scan` from `spv_module` (vertex shaders only); `vka_shader` `vin_fix` / `vin_mask` / `vin_types` | `// PEANUTS(upstream-candidate)` |
+| `dm/gfx/vk_android/vka_draw.c` | 2 | `vin_build` uses the corrected mask and types | `// PEANUTS(upstream-candidate)` |
+| `dm/gfx/vk_android/vka_pso.c` | 2 | `pw_vin_covered`: a static prewarm record missing the added locations is dropped | `// PEANUTS(upstream-candidate)` |
+| `dm/host/tests/t_android_spvpatch.c` | 2 | `SPV_VIN_ARR`, `SPV_VIN_ARR_ONLY` (spirv-as) and their checks | `// PEANUTS(upstream-candidate)` |
+| `docs/reference/rendering.md`, `docs/agents/symptoms.md`, `docs/env_switches.tsv`, `dm/games/010019A01E2F2000/README.md` | 1 each | the reference entry, its symptom line, the `DM_VK_VIN_ARRAYS` row, the game note's line | none (docs) |
+
+Tests: `t_android_spvpatch` passes with spirv-val (built on Windows with NDK clang and MSVC link; its three `vka_spv_table_pool` calls already took 11 of the 13 arguments since 6a4a28f5, so a copy with those calls completed was run); the split and retyped modules of Metroid Prime 4's vertex shaders pass `spirv-val --target-env vulkan1.3`; `test_docs.py`, `test_env_switches.py` pass, the other lane tests as before (`test_vk_android_upgrade.py`, `test_gfx_tests_makefile.py` failed before too). On the phone (Turnip): a cliff frame replayed with the switch off equals the live frame byte for byte, with it on the cliff is drawn (86 % of the pixels change); the test APK in play: the ghosting of cliffs and doors is gone. Upstream candidate: yes.
