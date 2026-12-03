@@ -109,6 +109,49 @@ static void bands_shapes(void) {
         for (unsigned l = 0; l < ds[i].levels; l++) n += bands_check(&ds[i], l, L.layers - 1); }
     nvn_texdesc d3 = {2, 0x25, 0, 0, 64, 64, 8, 2, 0, 0}; uint32_t br; uint64_t bb;
     CHECK(nvn_deswizzle_bands(&d3, 0, &br, &bb) == -1, "N a 3D texture has bands");
+    // 3D bands and sub-box decode (nvn_deswizzle_3d_bands / nvn_deswizzle_box)
+    {
+        nvn_texdesc d3s[] = {
+            {2, 0x25, 0, 0, 64, 64, 20, 2, 0, 0},
+            {2, 0x42, 0x20, 0, 256, 128, 32, 1, 0, 0},
+            {2, 0x50, 0x20, 0, 192, 96, 20, 1, 0, 0},
+            {2, 0x25, 0, 0, 32, 32, 32, 2, 0, 0x13},
+        };
+        unsigned n3 = 0;
+        for (unsigned i = 0; i < sizeof d3s / sizeof *d3s; i++) {
+            for (unsigned l = 0; l < d3s[i].levels; l++) {
+                uint32_t brows, bslices, rb, rows, slices, bpb; uint64_t bbytes, sbytes, base; unsigned th, td;
+                if (nvn_deswizzle_3d_bands(&d3s[i], l, &brows, &bslices, &bbytes, &sbytes) || nvn_deswizzle_geom(&d3s[i], l, 0, &rb, &rows, &slices, &base, &th, &td, &bpb)) {
+                    CHECK(0, "N3D shape %u level %u failed", i, l); continue;
+                }
+                nvn_texlayout L; nvn_tex_layout(&d3s[i], &L);
+                size_t pitch = rb, nlin = pitch * rows * slices, nst = L.size;
+                uint8_t *st = malloc(nst), *full = malloc(nlin);
+                for (size_t j = 0; j < nst; j++) st[j] = rnd();
+                CHECK(!nvn_deswizzle(&d3s[i], l, 0, st, full, pitch), "N3D full decode failed");
+                uint32_t nz = (slices + bslices - 1) / bslices, ny = (rows + brows - 1) / brows;
+                for (uint32_t tz = 0; tz < nz; tz++) {
+                    uint32_t z0 = tz * bslices, z1 = z0 + bslices < slices ? z0 + bslices : slices;
+                    for (uint32_t ty = 0; ty < ny; ty++) {
+                        uint32_t y0 = ty * brows, y1 = y0 + brows < rows ? y0 + brows : rows;
+                        uint64_t rel = (uint64_t)tz * sbytes + (uint64_t)ty * bbytes;
+                        size_t bsz = (size_t)(y1 - y0) * pitch * (z1 - z0);
+                        uint8_t *part = malloc(bsz); memset(part, 0xCD, bsz);
+                        CHECK(!nvn_deswizzle_box(&d3s[i], l, 0, st + base + rel, rel, part, pitch, y0, y1, z0, z1), "N3D box decode failed");
+                        int ok = 1;
+                        for (uint32_t z = z0; z < z1 && ok; z++)
+                            if (memcmp(part + (size_t)(z - z0) * (y1 - y0) * pitch, full + ((size_t)z * rows + y0) * pitch, (size_t)(y1 - y0) * pitch)) ok = 0;
+                        CHECK(ok, "N3D shape %u level %u band (%u,%u) differs", i, l, tz, ty);
+                        free(part); n3++;
+                    }
+                }
+                free(st); free(full);
+            }
+        }
+        uint32_t br3, bs3; uint64_t bb3, sb3;
+        CHECK(nvn_deswizzle_3d_bands(&ds[0], 0, &br3, &bs3, &bb3, &sb3) == -1, "N3D 2D texture accepted");
+        printf("  N3D %u 3D bands: each decoded from its own bytes only\n", n3);
+    }
     printf("  N %u bands: each read from its own bytes only\n", n);
 }
 // Tiles (the Vulkan replay's sparse residency images, vk_android/vka_sparse.c): in each tiled level of a sparse texture, 64 KB tile (tx, ty) of tw x th texels (nvn_tex_sparse_tiles)
@@ -138,6 +181,27 @@ static void tiles_shapes(void) {
     unsigned n = 0;
     for (unsigned i = 0; i < sizeof ds / sizeof *ds; i++) { nvn_texlayout L; nvn_tex_layout(&ds[i], &L); n += tiles_check(&ds[i], 0); n += tiles_check(&ds[i], L.layers - 1); }
     printf("  T %u blocks: each in the 64 KB tile of its texels, bands are tile rows\n", n);
+    // 3D sparse textures' 64 KB tile shape and block-to-tile mapping
+    {
+        nvn_texdesc d3t[] = {{2, 0x42, 0x20, 0, 384, 128, 32, 1, 0, 0}, {2, 0x50, 0x20, 0, 256, 128, 32, 1, 0, 0}};
+        const uint32_t want_tw[2] = {128, 64};
+        unsigned n3 = 0;
+        for (unsigned i = 0; i < 2; i++) {
+            uint32_t tw, th, td; int ntl = nvn_tex_sparse_tiles(&d3t[i], &tw, &th, &td);
+            CHECK(ntl == 1 && tw == want_tw[i] && th == 64 && td == 16, "T3D format %#x: tile %ux%ux%u levels %d", d3t[i].format, tw, th, td, ntl);
+            uint32_t rb, rows, slices, bpb; uint64_t base; unsigned tH, tD;
+            CHECK(!nvn_deswizzle_geom(&d3t[i], 0, 0, &rb, &rows, &slices, &base, &tH, &tD, &bpb) && tH == 1 && tD == 4, "T3D geom format %#x", d3t[i].format);
+            uint32_t ntx = (d3t[i].width + tw - 1) / tw, nty = (d3t[i].height + th - 1) / th, bx = d3t[i].width / 4;
+            int bad = 0;
+            for (uint32_t z = 0; z < slices && !bad; z++) for (uint32_t y = 0; y < rows && !bad; y++) for (uint32_t x = 0; x < bx && !bad; x++) {
+                uint64_t o = nvn_bl_offset(x * bpb, y, z, rb, rows, tH, tD);
+                uint64_t t = ((uint64_t)(z / td) * nty + (y * 4 / th)) * ntx + (x * 4 / tw);
+                if (o / 0x10000 != t) { bad = 1; CHECK(0, "T3D format %#x block (%u,%u,%u) at %#llx not in tile %llu", d3t[i].format, x, y, z, (unsigned long long)o, (unsigned long long)t); }
+                n3++;
+            }
+        }
+        printf("  T3D %u 3D blocks: each in the 64 KB 3D tile of its texels\n", n3);
+    }
 }
 static void differential_shapes(void) {
     static const int formats[] = {0x01, 0x0D, 0x19, 0x1D, 0x22, 0x25, 0x29, 0x2E, 0x42, 0x44, 0x82, 0x85};

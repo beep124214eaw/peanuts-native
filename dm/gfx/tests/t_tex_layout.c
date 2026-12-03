@@ -30,6 +30,10 @@ static const shape_t driver[] = {
     {"sparse DXT1 384x384, narrower than a tile",   1, 0x45, 0x20, 384, 384, 1, 1, 0, 0,     0x20000, 0x20000, 0, 0x10000, 4, 0},
     {"sparse DXT5 384x384, a tile wide",            1, 0x48, 0x20, 384, 384, 1, 1, 0, 0,     0x40000, 0x40000, 0, 0x10000, 3, 0},
     {"sparse BGRA8 1350x270",                       1, 0x9c, 0x20, 1350, 270, 1, 1, 0, 0,    0x210000, 0x210000, 0, 0x10000, 4, 0},
+    // 3D sparse textures take standard 64 KB 3D tile block height and depth
+    {"sparse 3D BC1 1664x448x1344",                 2, 0x42, 0x20, 1664, 448, 1344, 1, 0, 0, 500957184ull, 500957184ull, 0, 0x10000, 1, 4},
+    {"sparse 3D BC6H 1664x448x1344",                2, 0x50, 0x20, 1664, 448, 1344, 1, 0, 0, 1001914368ull, 1001914368ull, 0, 0x10000, 1, 4},
+    {"sparse 3D BC1 64x64x8, under a tile",         2, 0x42, 0x20, 64, 64, 8, 1, 0, 0,       0x10000, 0x10000, 0, 0x10000, 0, 3},
 };
 
 int main(void) {
@@ -48,6 +52,13 @@ int main(void) {
     nvn_texdesc icon = {.target = 1, .format = 0x48, .flags = 0x20, .width = 192, .height = 160, .depth = 1, .levels = 1};
     uint32_t tw, th, td; int tiled = nvn_tex_sparse_tiles(&icon, &tw, &th, &td);
     if (tw != 256 || th != 256 || tiled) { fail++; printf("FAIL sparse DXT5 192x160: tile %ux%u texels, %d tiled levels; want 256x256, 0\n", tw, th, tiled); }
-    printf("t_tex_layout: %d of %d shapes match\n", n + 1 - fail, n + 1);
+    // 3D sparse tile layout checks (128x64x16 BC1, 64x64x16 BC6H)
+    nvn_texdesc gi_bc1 = {.target = 2, .format = 0x42, .flags = 0x20, .width = 1664, .height = 448, .depth = 1344, .levels = 1};
+    tiled = nvn_tex_sparse_tiles(&gi_bc1, &tw, &th, &td);
+    if (tw != 128 || th != 64 || td != 16 || tiled != 1) { fail++; printf("FAIL sparse 3D BC1: tile %ux%ux%u levels %d; want 128x64x16, 1\n", tw, th, td, tiled); }
+    nvn_texdesc gi_bc6 = {.target = 2, .format = 0x50, .flags = 0x20, .width = 1664, .height = 448, .depth = 1344, .levels = 1};
+    tiled = nvn_tex_sparse_tiles(&gi_bc6, &tw, &th, &td);
+    if (tw != 64 || th != 64 || td != 16 || tiled != 1) { fail++; printf("FAIL sparse 3D BC6H: tile %ux%ux%u levels %d; want 64x64x16, 1\n", tw, th, td, tiled); }
+    printf("t_tex_layout: %d of %d shapes match\n", n + 3 - fail, n + 3);
     return fail != 0;
 }
