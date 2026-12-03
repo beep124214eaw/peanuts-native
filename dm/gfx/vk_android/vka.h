@@ -549,11 +549,17 @@ typedef struct vka_shader {
     vkrs_fb rs_fb;                      // PEANUTS: the 2D textures it fetches from or sizes by pixel (vkrs_spv_scan, #703): the ones rs_fetch_fix brings to one scale
     vkid_tab idecl;                     // PEANUTS: its set 0 shader images that declare a format (vka_imgdecl.h): viewed in that format (vka_draw.c)
     uint8_t rs_fetch;                   // PEANUTS: it reads the support buffer's render_scale[1 + i] (a fetch by pixel or a size query of a 2D texture: vka_resscale.h vkrs_spv_scan), read only while DM_RES_SCALE is on
+    uint32_t fs_arr_mask, fs_flat, fs_nopersp; struct vka_shader *fs_ivar;   // pixel shader input array locations and Maxwell SPH interpolation masks (vka_shader.c)
 } vka_shader;
 // An instanced variant's key (vka_draw.c's instanced runs): its base shader's key XOR this. It is no key of the shader library, and the variant depends on the uniform
 // binding it was made for, which a pipeline key does not record: the prewarm list records the base key and the binding instead (pwrec.inst)
 #define VKA_INST_KEY_XOR 0x494e5354494e5354ull
+#define VKA_FIMAP_KEY_XOR 0x46494d4150464958ull   // pixel shader variant rebuilt with its Maxwell SPH Flat / NoPerspective masks after prewarm
 static inline int vka_shader_is_variant(const vka_shader *s) { return s && s->e && s->key != s->e->key; }
+static inline int vka_fimap_is_variant(const vka_shader *s) { return s && s->e && !s->inst_bind && s->key == (s->e->key ^ VKA_FIMAP_KEY_XOR); }
+void vka_fs_imap_load(const char *path);          // load noted Maxwell SPH pixel interpolation masks before startup prewarm (vka_shader.c)
+int vka_fs_imap_dirty(void);                      // whether new SPH pixel interpolation masks were noted since the last save
+int vka_fs_imap_save(const char *path, const char *tmp);   // save noted SPH pixel interpolation masks atomically
 vka_shader *vka_inst_variant(vka_shader *s, uint32_t binding);   // the instanced variant of s for that binding (vka_draw.c), for the prewarm threads; NULL with DM_VK_INSTANCE off
 int vka_shader_variant_key(uint64_t key);   // 1 when a key is no library key but an instanced variant's (an older prewarm list's record), without a red line
 typedef struct { vka_shader *sh[VKA_NSTAGE]; unsigned bad; } vka_progsh;   // by NVN stage; bad: stages whose shader is refused (bit = NVN stage) or VKA_BAD_MISSING (their draws are skipped)

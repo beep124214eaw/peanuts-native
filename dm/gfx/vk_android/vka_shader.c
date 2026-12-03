@@ -312,7 +312,7 @@ size_t vka_shader_drop_modules(void) {
     pthread_mutex_lock(&g_mu);
     for (size_t i = 0; i < g_shcap; i++) {
         vka_shader *s = g_sh[i].sh;
-        if (!s || s->vin || s->fout || s->img || s->tex || s->gslink || s->gs_claim || s->frz[0] || s->frz[1]) continue;
+        if (!s || s->vin || s->fout || s->img || s->tex || s->gslink || s->gs_claim || s->frz[0] || s->frz[1] || s->fs_ivar) continue;
         for (size_t v = 0; v < sizeof s->mods / sizeof *s->mods; v++) if (s->mods[v]) { vk.vkDestroyShaderModule(V.dev, s->mods[v], NULL); s->mods[v] = VK_NULL_HANDLE; n++; }
     }
     pthread_mutex_unlock(&g_mu);
@@ -429,13 +429,137 @@ static void quad_shfl(uint64_t key, int stage, uint32_t **w, size_t *nb) {
     free(*w); *w = o; *nb = on * 4;
 }
 // PEANUTS end
+// Maxwell fragment shader SPH interpolation map (Flat / NoPerspective) for input arrays.
+// When Ryujinx translates a pixel shader that dynamically indexes inputs, it emits one Input vec4[N] array at Location 0, which drops per-location Flat / NoPerspective
+// decorations from the Maxwell SPH (words 6..13 at code + 0x48). Live programs supply their guest code in hle_nvn.c (nvn_fs_imap_note); noted masks are persisted beside
+// the pipeline cache (<pcache>.imap, loaded before startup prewarm) and can also be supplied via DM_VK_FS_IMAP_FILE for frame replay. DM_VK_FS_IMAP=0 (restart): off.
+typedef struct { uint64_t key; uint32_t flat, nopersp; } fi_ent;
+_Static_assert(sizeof(fi_ent) == 16, "fi_ent size");
+static pthread_mutex_t g_fi_mu = PTHREAD_MUTEX_INITIALIZER;
+static fi_ent *g_fi; static size_t g_ficap, g_fin;
+static _Atomic int g_fi_dirty;
+static pthread_once_t g_fi_env_once = PTHREAD_ONCE_INIT;
+static int fs_imap_on(void) {
+    static _Atomic int v = -1;
+    int cur = atomic_load_explicit(&v, memory_order_relaxed);
+    if (cur < 0) { cur = VKA_ENV("DM_VK_FS_IMAP", 1); atomic_store_explicit(&v, cur, memory_order_relaxed); }
+    return cur;
+}
+static int fi_put_locked(uint64_t key, uint32_t flat, uint32_t nopersp, int mark_dirty) {
+    if (!key || !(flat | nopersp)) return 0;
+    if (2 * (g_fin + 1) > g_ficap) {
+        size_t nc = g_ficap ? 2 * g_ficap : 256;
+        fi_ent *n = calloc(nc, sizeof *n);
+        if (!n) return 0;
+        for (size_t i = 0; i < g_ficap; i++) if (g_fi[i].key) {
+            size_t j = hslot(g_fi[i].key, nc); while (n[j].key) j = (j + 1) & (nc - 1); n[j] = g_fi[i];
+        }
+        free(g_fi); g_fi = n; g_ficap = nc;
+    }
+    size_t j = hslot(key, g_ficap);
+    while (g_fi[j].key && g_fi[j].key != key) j = (j + 1) & (g_ficap - 1);
+    if (g_fi[j].key == key && g_fi[j].flat == flat && g_fi[j].nopersp == nopersp) return 0;
+    if (!g_fi[j].key) g_fin++;
+    g_fi[j] = (fi_ent){key, flat, nopersp};
+    if (mark_dirty) atomic_store(&g_fi_dirty, 1);
+    return 1;
+}
+void nvn_fs_imap_note(const uint8_t key[8], const void *control, const void *code, uint32_t ncode) {
+    (void)control;
+    if (!code || ncode < 0x80) return;
+    uint32_t magic = 0, w0 = 0;
+    memcpy(&magic, code, 4);
+    memcpy(&w0, (const uint8_t *)code + 0x30, 4);
+    if (magic != 0x12345678u || (w0 & 0x1fu) != 2u || ((w0 >> 10) & 0xfu) != 5u) return;   // Maxwell graphics binary + Type 2 Fragment SPH only
+    const uint8_t *imap = (const uint8_t *)code + 0x48;             // SPH words 6..13: 32 locations, 2 bits per lane
+    uint32_t flat = 0, nopersp = 0;
+    for (uint32_t loc = 0; loc < 32; loc++) {
+        uint8_t b = imap[loc]; unsigned m = 0;
+        for (unsigned c = 0; c < 4 && !m; c++) m = (b >> (2 * c)) & 3u;   // first used component, matching Ryujinx GetFirstUsedType
+        if (m == 1) flat |= 1u << loc;
+        else if (m == 3) nopersp |= 1u << loc;
+    }
+    if (!(flat | nopersp)) return;
+    uint64_t k = vka_shlib_key(key);
+    pthread_mutex_lock(&g_fi_mu);
+    fi_put_locked(k, flat, nopersp, 1);
+    pthread_mutex_unlock(&g_fi_mu);
+}
+void vka_fs_imap_load(const char *path) {
+    if (!path || !*path) return;
+    FILE *f = fopen(path, "rb"); if (!f) return;
+    struct { char magic[8]; uint32_t count, pad; } hdr;
+    int ok = fread(&hdr, sizeof hdr, 1, f) == 1 && !memcmp(hdr.magic, "NXVKFI1\0", 8) && hdr.count <= (1u << 20);
+    fi_ent *buf = ok && hdr.count ? malloc((size_t)hdr.count * sizeof *buf) : NULL;
+    if (ok && hdr.count && (!buf || fread(buf, sizeof *buf, hdr.count, f) != hdr.count)) ok = 0;
+    fclose(f);
+    if (ok && hdr.count) {
+        pthread_mutex_lock(&g_fi_mu);
+        for (uint32_t i = 0; i < hdr.count; i++) fi_put_locked(buf[i].key, buf[i].flat, buf[i].nopersp, 0);
+        pthread_mutex_unlock(&g_fi_mu);
+        VLOG("pixel input interpolation map: %u entries read from %s", hdr.count, path);
+    }
+    free(buf);
+}
+static void fi_env_load(void) { const char *p = getenv("DM_VK_FS_IMAP_FILE"); if (p && *p) vka_fs_imap_load(p); }
+static int fs_imap_find(uint64_t key, uint32_t *flat, uint32_t *nopersp) {
+    *flat = *nopersp = 0;
+    if (!key) return 0;
+    pthread_once(&g_fi_env_once, fi_env_load);
+    pthread_mutex_lock(&g_fi_mu);
+    int found = 0;
+    if (g_ficap) {
+        for (size_t i = hslot(key, g_ficap);; i = (i + 1) & (g_ficap - 1)) {
+            if (!g_fi[i].key) break;
+            if (g_fi[i].key == key) { *flat = g_fi[i].flat; *nopersp = g_fi[i].nopersp; found = 1; break; }
+        }
+    }
+    pthread_mutex_unlock(&g_fi_mu);
+    return found;
+}
+int vka_fs_imap_dirty(void) { return atomic_load(&g_fi_dirty) != 0; }
+int vka_fs_imap_save(const char *path, const char *tmp) {
+    if (!path || !*path || !tmp || !*tmp || !atomic_exchange(&g_fi_dirty, 0)) return 0;
+    pthread_mutex_lock(&g_fi_mu);
+    size_t n = g_fin;
+    fi_ent *snap = n ? malloc(n * sizeof *snap) : NULL;
+    size_t k = 0;
+    if (snap) for (size_t i = 0; i < g_ficap && k < n; i++) if (g_fi[i].key) snap[k++] = g_fi[i];
+    pthread_mutex_unlock(&g_fi_mu);
+    if (!snap || !k) { free(snap); return 0; }
+    struct { char magic[8]; uint32_t count, pad; } hdr = {"NXVKFI1", (uint32_t)k, 0};
+    FILE *f = fopen(tmp, "wb");
+    int ok = f && fwrite(&hdr, sizeof hdr, 1, f) == 1 && fwrite(snap, sizeof *snap, k, f) == k;
+    if (f && fclose(f)) ok = 0;
+    free(snap);
+    if (ok && !rename(tmp, path)) return (int)k;
+    unlink(tmp);
+    atomic_store(&g_fi_dirty, 1);
+    return 0;
+}
+static void fs_imap_prep(const dmsh_vk_entry *e, uint32_t fs_flat, uint32_t fs_nopersp, uint32_t **w, size_t *nb) {
+    if (e->stage != DMSH_VK_STAGE_FS || !(fs_flat | fs_nopersp) || !fs_imap_on()) return;
+    size_t on = 0; char err[256] = "";
+    uint32_t *o = vka_spv_fs_imap(*w, *nb / 4, fs_flat, fs_nopersp, &on, err, sizeof err);
+    if (o) {
+        free(*w); *w = o; *nb = on * 4;
+        static _Atomic uint64_t n; uint64_t k = atomic_fetch_add(&n, 1) + 1;
+        if (k <= 8 || !(k & (k - 1)))
+            VLOG("pixel shader %016llx: input array split for SPH interpolation (flat %#x, noperspective %#x; %llu module%s; DM_VK_FS_IMAP=0 off)",
+                 (unsigned long long)e->key, fs_flat, fs_nopersp, (unsigned long long)k, k == 1 ? "" : "s");
+    } else if (err[0]) {
+        static _Atomic int n; if (atomic_fetch_add(&n, 1) < 8)
+            VRED("pixel shader %016llx: input array interpolation not restored (%s)", (unsigned long long)e->key, err);
+    }
+}
 // The library's words for a module, made ready for this device: subgroups of one lane where the stage has none (single_lane), a geometry shader's empty runs filled (gs_fill)
-static void prep_words(const dmsh_vk_entry *e, uint64_t key, uint32_t **w, size_t *nb) {
+static void prep_words(const dmsh_vk_entry *e, uint64_t key, uint32_t fs_flat, uint32_t fs_nopersp, uint32_t **w, size_t *nb) {
     if (e->stage == DMSH_VK_STAGE_FS) {   // PEANUTS(upstream-candidate): apply depth precision to existing packs and every derived pixel module.
         size_t count = 0;
         uint32_t *precise = vka_spv_precise_depth(*w, *nb / sizeof **w, &count);
         if (precise) { free(*w); *w = precise; *nb = count * sizeof **w; }
     }
+    fs_imap_prep(e, fs_flat, fs_nopersp, w, nb);
     if (e->flags & DMSH_VK_F_SUBGROUP) single_lane(key, e->stage, w, nb);
     if (e->flags & DMSH_VK_F_SUBGROUP) quad_shfl(key, e->stage, w, nb);   // PEANUTS: quad shuffles keep their helper lanes
     gs_fill(key, e->stage, w, nb);
@@ -543,14 +667,15 @@ static int terrain_normal_centroid(uint32_t **words, size_t *bytes) {
     }
     return 0;
 }
-static VkShaderModule spv_module(const vka_shlib *L, const dmsh_vk_entry *e, const dmsh_vk_module *m, uint64_t key, const char **why, char *err, size_t errn, uint8_t *fcomp, int variant) {
+static VkShaderModule spv_module(const vka_shlib *L, const dmsh_vk_entry *e, const dmsh_vk_module *m, uint64_t key, const char **why, char *err, size_t errn, uint8_t *fcomp, int variant, uint32_t fs_flat, uint32_t fs_nopersp, uint32_t *fs_arr) {
     size_t nb = 0; uint32_t *w = lib_words(L, e, m, &nb, err, errn);
     if (!w) { *why = err; return VK_NULL_HANDLE; }
+    if (fs_arr) *fs_arr = vka_spv_fs_in_arrays(w, nb / 4);
     if (variant == VKA_MOD_TERRAIN_NORMAL && !terrain_normal_centroid(&w, &nb)) { // PEANUTS (PR #164)
         free(w); *why = "terrain normal centroid variant could not be made"; return VK_NULL_HANDLE;
     }
     if (fcomp && vka_spv_fout_comps(w, nb / 4, fcomp)) memset(fcomp, 0xf, 8);   // a pixel shader's output components (the colour write mask: vka_draw.c)
-    prep_words(e, key, &w, &nb);
+    prep_words(e, key, fs_flat, fs_nopersp, &w, &nb);
     VkShaderModuleCreateInfo ci = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = nb, .pCode = w};
     VkShaderModule mod = VK_NULL_HANDLE; VkResult r = vk.vkCreateShaderModule(V.dev, &ci, NULL, &mod);
     free(w);
@@ -564,7 +689,7 @@ VkShaderModule vka_shader_inst_module(vka_shader *s, uint32_t binding, uint32_t 
     char err[256]; const dmsh_vk_module *m = vka_shlib_module(s->lib, s->e, DMSH_VK_MOD_BASE);
     size_t nb = 0; uint32_t *w = m ? lib_words(s->lib, s->e, m, &nb, err, sizeof err) : NULL;
     if (!w) return VK_NULL_HANDLE;
-    prep_words(s->e, s->key, &w, &nb);
+    prep_words(s->e, s->key, s->fs_flat, s->fs_nopersp, &w, &nb);
     size_t on = 0; uint32_t *o = vka_spv_instance(w, nb / 4, binding, loc, &on, err, sizeof err);
     free(w);
     if (!o) { static _Atomic int n; if (atomic_fetch_add(&n, 1) < 16) VLOG("instanced runs: shader %016llx (binding %u) takes no variant: %s", (unsigned long long)s->key, binding, err); return VK_NULL_HANDLE; }
@@ -585,6 +710,7 @@ vka_shader *vka_shader_remap(vka_shader *s, uint64_t map) {
     vka_shader *v = NULL; char err[256] = ""; uint32_t mv = 0, cs = 0;
     const dmsh_vk_module *m = ncache < 32 ? vka_shlib_module(s->lib, s->e, DMSH_VK_MOD_BASE) : NULL;
     size_t nb = 0; uint32_t *w = m ? lib_words(s->lib, s->e, m, &nb, err, sizeof err) : NULL;
+    if (w) fs_imap_prep(s->e, s->fs_flat, s->fs_nopersp, &w, &nb);
     if (w && (s->e->flags & DMSH_VK_F_SUBGROUP)) single_lane(s->key, s->e->stage, &w, &nb);
     size_t on = 0; uint32_t *o = w ? vka_spv_input_remap(w, nb / 4, map, &on, &mv, &cs, err, sizeof err) : NULL;
     free(w);
@@ -594,7 +720,7 @@ vka_shader *vka_shader_remap(vka_shader *s, uint64_t map) {
     free(o);
     if (mod && (v = calloc(1, sizeof *v))) {
         *v = *s; memset(v->mods, 0, sizeof v->mods); v->mods[DMSH_VK_MOD_BASE] = mod;
-        v->vin = v->fout = NULL; v->img = NULL; v->tex = NULL; v->gslink = NULL; v->gs_claim = VK_NULL_HANDLE; v->inst_bind = 0;
+        v->vin = v->fout = NULL; v->img = NULL; v->tex = NULL; v->gslink = NULL; v->gs_claim = VK_NULL_HANDLE; v->inst_bind = 0; v->fs_ivar = NULL;
         v->key = s->key ^ 0x52454d41505f5053ull ^ map * 0x9E3779B97F4A7C15ull;   // ("REMAP_PS"): no library key
         VLOG("pixel shader %016llx for another mesh module: inputs at locations %#x moved, at %#x made (0, 0, 0, 1) (map %016llx)", (unsigned long long)s->key, mv, cs, (unsigned long long)map);
     } else {
@@ -611,7 +737,7 @@ VkShaderModule vka_shader_module(vka_shader *s, int variant) {
     const dmsh_vk_module *m = vka_shlib_module(s->lib, s->e, variant == VKA_MOD_TERRAIN_NORMAL ? DMSH_VK_MOD_UINT_MIXED : variant); // PEANUTS (PR #164)
     if (!m) return VK_NULL_HANDLE;
     const char *why = NULL; char err[256];
-    VkShaderModule mod = spv_module(s->lib, s->e, m, s->key, &why, err, sizeof err, NULL, variant); // PEANUTS (PR #164)
+    VkShaderModule mod = spv_module(s->lib, s->e, m, s->key, &why, err, sizeof err, NULL, variant, s->fs_flat, s->fs_nopersp, NULL); // PEANUTS (PR #164)
     if (!mod) { static _Atomic int n; if (atomic_fetch_add(&n, 1) < 8) VRED("shader %016llx variant %d: %s", (unsigned long long)s->key, variant, why); return VK_NULL_HANDLE; }
     pthread_mutex_lock(&g_mu);
     if (s->mods[variant]) { pthread_mutex_unlock(&g_mu); vk.vkDestroyShaderModule(V.dev, mod, NULL); return s->mods[variant]; }
@@ -626,7 +752,7 @@ static int gs_words(vka_shader *s, uint32_t **out, size_t *on, char *err, size_t
     const dmsh_vk_module *m = vka_shlib_module(s->lib, s->e, DMSH_VK_MOD_BASE);
     size_t nb = 0; uint32_t *w = m ? lib_words(s->lib, s->e, m, &nb, err, errn) : NULL;
     if (!w) return -1;
-    prep_words(s->e, s->key, &w, &nb);
+    prep_words(s->e, s->key, 0, 0, &w, &nb);
     int r = vka_spv_gs_claim(w, nb / 4, VKA_GS_CLAIM_BINDING, out, on, err, errn);
     free(w); return r;
 }
@@ -660,7 +786,7 @@ VkShaderModule vka_shader_spec_module(vka_shader *s, int gl) {
     char err[256] = ""; VkShaderModule mod = VK_NULL_HANDLE;
     const dmsh_vk_module *m = vka_shlib_module(s->lib, s->e, DMSH_VK_MOD_BASE);
     size_t nb = 0; uint32_t *w = m ? lib_words(s->lib, s->e, m, &nb, err, sizeof err) : NULL;
-    if (w) prep_words(s->e, s->key, &w, &nb);
+    if (w) prep_words(s->e, s->key, 0, 0, &w, &nb);
     size_t on = 0; uint32_t *o = w ? vka_spv_spec_freeze(w, nb / 4, DMSH_VK_SPEC_GL_DEPTH, (uint32_t)gl, &on) : NULL;
     free(w);
     if (o) { VkShaderModuleCreateInfo ci = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = on * 4, .pCode = o};
@@ -690,8 +816,9 @@ VkShaderModule vka_shader_gs_link_module(vka_shader *gs, vka_shader *vs, vka_sha
     pthread_mutex_unlock(&g_mu);
     char err[256] = ""; size_t gn = 0, vn = 0, fn = 0, on = 0; uint32_t *g = NULL, *o = NULL, copied = 0, nulled = 0; VkShaderModule mod = VK_NULL_HANDLE;
     if (claim) { if (gs_words(gs, &g, &gn, err, sizeof err) <= 0) { free(g); g = NULL; } }   // (gn in words)
-    else if ((g = base_words(gs, &gn, err, sizeof err))) { prep_words(gs->e, gs->key, &g, &gn); gn /= 4; }
+    else if ((g = base_words(gs, &gn, err, sizeof err))) { prep_words(gs->e, gs->key, 0, 0, &g, &gn); gn /= 4; }
     uint32_t *v = g ? base_words(vs, &vn, err, sizeof err) : NULL, *f = v ? base_words(fs, &fn, err, sizeof err) : NULL;
+    if (f) fs_imap_prep(fs->e, fs->fs_flat, fs->fs_nopersp, &f, &fn);   // match split fragment inputs
     if (f) o = vka_spv_gs_link(g, gn, v, vn / 4, f, fn / 4, &copied, &nulled, &on, err, sizeof err);
     if (o) { VkShaderModuleCreateInfo ci = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = on * 4, .pCode = o};
              VkResult r = vk.vkCreateShaderModule(V.dev, &ci, NULL, &mod); if (r) { snprintf(err, sizeof err, "vkCreateShaderModule %d", r); mod = VK_NULL_HANDLE; } }
@@ -716,7 +843,7 @@ VkShaderModule vka_shader_vin_module(vka_shader *s, uint32_t umask, uint32_t sma
     VkShaderModule mod = VK_NULL_HANDLE; char err[256] = ""; int own = 0;   // own: made here (the base module of the fallback is the shader's, never destroyed)
     const dmsh_vk_module *m = vka_shlib_module(s->lib, s->e, DMSH_VK_MOD_BASE);
     size_t nb = 0; uint32_t *w = m ? lib_words(s->lib, s->e, m, &nb, err, sizeof err) : NULL;
-    if (w) prep_words(s->e, s->key, &w, &nb);
+    if (w) prep_words(s->e, s->key, 0, 0, &w, &nb);
     size_t on = 0; uint32_t *o = w ? vka_spv_vin_retype(w, nb / 4, umask, smask, &on, err, sizeof err) : NULL;
     if (o) { VkShaderModuleCreateInfo ci = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = on * 4, .pCode = o};
              VkResult r = vk.vkCreateShaderModule(V.dev, &ci, NULL, &mod); if (r) { snprintf(err, sizeof err, "vkCreateShaderModule %d", r); mod = VK_NULL_HANDLE; } else own = 1; }
@@ -741,7 +868,7 @@ VkShaderModule vka_shader_fout_module(vka_shader *s, uint32_t umask, uint32_t sm
     VkShaderModule mod = VK_NULL_HANDLE; char err[256] = ""; int own = 0;
     const dmsh_vk_module *m = vka_shlib_module(s->lib, s->e, DMSH_VK_MOD_BASE);
     size_t nb = 0; uint32_t *w = m ? lib_words(s->lib, s->e, m, &nb, err, sizeof err) : NULL;
-    if (w) prep_words(s->e, s->key, &w, &nb);
+    if (w) prep_words(s->e, s->key, s->fs_flat, s->fs_nopersp, &w, &nb);
     size_t on = 0; uint32_t *o = w ? vka_spv_fout_retype(w, nb / 4, umask, smask, &on, err, sizeof err) : NULL;
     if (o) { VkShaderModuleCreateInfo ci = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = on * 4, .pCode = o};
              VkResult r = vk.vkCreateShaderModule(V.dev, &ci, NULL, &mod); if (r) { snprintf(err, sizeof err, "vkCreateShaderModule %d", r); mod = VK_NULL_HANDLE; } else own = 1; }
@@ -773,7 +900,7 @@ VkShaderModule vka_shader_img_module(vka_shader *s, uint64_t umask, uint64_t sma
     int var = cs_variant(s);
     const dmsh_vk_module *m = vka_shlib_module(s->lib, s->e, var);
     size_t nb = 0; uint32_t *w = m ? lib_words(s->lib, s->e, m, &nb, err, sizeof err) : NULL;
-    if (w) prep_words(s->e, s->key, &w, &nb);
+    if (w) prep_words(s->e, s->key, 0, 0, &w, &nb);
     if (w && fmask) {   // (compute: stage 0's binding range)
         size_t fn = 0; uint32_t *f = vka_spv_img_floatize(w, nb / 4, 0, fmask, h4mask, h2mask, &fn, err, sizeof err);
         free(w); w = f; nb = fn * 4;
@@ -818,7 +945,7 @@ VkShaderModule vka_shader_tex_module(vka_shader *s, const vka_texmod_key *key) {
     const dmsh_vk_module *m = vka_shlib_module(s->lib, s->e, k.variant);
     size_t nb = 0; uint32_t *w = m ? lib_words(s->lib, s->e, m, &nb, err, sizeof err) : NULL;
     if (!m) snprintf(err, sizeof err, "no module of variant %d", k.variant);
-    if (w) prep_words(s->e, s->key, &w, &nb);
+    if (w) prep_words(s->e, s->key, s->fs_flat, s->fs_nopersp, &w, &nb);
     size_t on = 0; uint32_t *o;
     if (w && (k.vin_u | k.vin_s)) { o = vka_spv_vin_retype(w, nb / 4, k.vin_u, k.vin_s, &on, err, sizeof err); free(w); w = o; nb = on * 4; }
     if (w && (k.fout_u | k.fout_s)) { o = vka_spv_fout_retype(w, nb / 4, k.fout_u, k.fout_s, &on, err, sizeof err); free(w); w = o; nb = on * 4; }
@@ -881,9 +1008,10 @@ vka_shader *vka_shader_make(const vka_shlib *L, uint64_t key) {
         { const tp_ent *tp = why ? NULL : tabpool_of(L, e); if (tp) s->b = tp->b; }   // PEANUTS: its arrays over tables of handles as their samplers (tabpool, above)
         const dmsh_vk_module *m = why ? NULL : vka_shlib_module(L, e, DMSH_VK_MOD_BASE);
         if (!why && !m) why = "no base module";
+        if (m && e->stage == DMSH_VK_STAGE_FS && fs_imap_on()) fs_imap_find(key, &s->fs_flat, &s->fs_nopersp);
         memset(s->fcomp, 0xf, sizeof s->fcomp);
         if (m && V.memu && (e->stage == DMSH_VK_STAGE_TS || e->stage == DMSH_VK_STAGE_MS)) {}   // drawn through compute: its converted modules are made at its first draw (vka_memu.c)
-        else if (m) s->mods[DMSH_VK_MOD_BASE] = spv_module(L, e, m, key, &why, err, sizeof err, e->stage == DMSH_VK_STAGE_FS && VKA_ENV("DM_VK_FOUT_COMPS", 1) ? s->fcomp : NULL, DMSH_VK_MOD_BASE); // PEANUTS (PR #164)
+        else if (m) s->mods[DMSH_VK_MOD_BASE] = spv_module(L, e, m, key, &why, err, sizeof err, e->stage == DMSH_VK_STAGE_FS && VKA_ENV("DM_VK_FOUT_COMPS", 1) ? s->fcomp : NULL, DMSH_VK_MOD_BASE, s->fs_flat, s->fs_nopersp, e->stage == DMSH_VK_STAGE_FS ? &s->fs_arr_mask : NULL); // PEANUTS (PR #164)
         if (m && !why && vka_rs_on() && s->mods[DMSH_VK_MOD_BASE]) rs_scan(s, L, e, m);   // PEANUTS: DM_RES_SCALE: its use of the translator's scale code (above)
         // PEANUTS: the formats its shader images declare (vka_imgdecl.h), when it has any. Not on Qualcomm's driver (512.676, Adreno 740): an R32_UINT / R32G32_UINT view
         // puts that format in the image's format list, the driver then makes the image without UBWC, and Kirby Star Allies' G-buffer, drawn uncompressed, came out in five
@@ -918,16 +1046,19 @@ vka_shader *vka_shader_make(const vka_shlib *L, uint64_t key) {
     return s->bad ? NULL : s;
 }
 
+static vka_shader *fs_imap_resolve(vka_shader *s);
 // A shader of the game's library by key, the library loaded if it is not yet (the prewarm threads, vka_pso.c); NULL = no library, not in it, or refused
 int vka_shader_variant_key(uint64_t key) {
     pthread_mutex_lock(&g_mu); int ok = lib_load(); pthread_mutex_unlock(&g_mu);
-    return ok && !vka_shlib_find(&g_lib, key) && vka_shlib_find(&g_lib, key ^ VKA_INST_KEY_XOR);
+    return ok && !vka_shlib_find(&g_lib, key) && (vka_shlib_find(&g_lib, key ^ VKA_INST_KEY_XOR) || vka_shlib_find(&g_lib, key ^ VKA_FIMAP_KEY_XOR));
 }
 vka_shader *vka_shader_by_key(uint64_t key) {
     pthread_mutex_lock(&g_mu); int ok = lib_load(); pthread_mutex_unlock(&g_mu);
     if (ok && V.memu && !vka_shlib_find(&g_lib, key)) { vka_shader *d = vka_memu_by_key(key); if (d) return d; }   // a task / mesh shader's compute or vertex form (the prewarm list's)
     const vka_shlib *L = &g_lib; if (ok) lib_find(key, &L);   // PEANUTS: or a mod's library (lib_find)
-    return ok ? vka_shader_make(L, key) : NULL;   // PEANUTS: L
+    vka_shader *s = ok ? vka_shader_make(L, key) : NULL;   // PEANUTS: L
+    if (s && s->e && s->e->stage == DMSH_VK_STAGE_FS) s = fs_imap_resolve(s);
+    return s;
 }
 // PEANUTS: the keys of the library's entries of one stage (DMSH_VK_STAGE_*), at most max of them in out, in key order: how many the library has (more than max: only
 // max written), -1 = no library. For the compute warm-up (vka_pso.c cw_main)
@@ -1027,6 +1158,36 @@ void mtl_prog_prefetch(const prog_t *p) {
     for (unsigned i = 0; i < p->nstage && i < 6; i++) if (prog_key(p, i, md[n])) n++;
     vka_pso_prefetch(md, n);
 }
+// When startup prewarm built a pixel shader with an Input array before nvnProgramSetShaders noted its Maxwell SPH interpolation map,
+// live draws take a variant of that shader (key XOR VKA_FIMAP_KEY_XOR) whose modules carry the noted Flat / NoPerspective masks, so stale prewarmed pipelines are bypassed
+static vka_shader *fs_imap_resolve(vka_shader *s) {
+    if (!s || !s->fs_arr_mask || !fs_imap_on()) return s;
+    uint32_t fl = 0, np = 0;
+    if (!fs_imap_find(s->e->key, &fl, &np)) return s;
+    fl &= s->fs_arr_mask; np &= s->fs_arr_mask;
+    if (fl == (s->fs_flat & s->fs_arr_mask) && np == (s->fs_nopersp & s->fs_arr_mask)) return s;
+    pthread_mutex_lock(&g_mu);
+    vka_shader *have = s->fs_ivar && s->fs_ivar->fs_flat == fl && s->fs_ivar->fs_nopersp == np ? s->fs_ivar : NULL;
+    pthread_mutex_unlock(&g_mu);
+    if (have) return have;
+    const dmsh_vk_module *m = vka_shlib_module(s->lib, s->e, DMSH_VK_MOD_BASE);
+    if (!m) return s;
+    const char *why = NULL; char err[256] = "";
+    VkShaderModule mod = spv_module(s->lib, s->e, m, s->key ^ VKA_FIMAP_KEY_XOR, &why, err, sizeof err, NULL, DMSH_VK_MOD_BASE, fl, np, NULL);
+    if (!mod) return s;
+    vka_shader *v = calloc(1, sizeof *v);
+    if (!v) { vk.vkDestroyShaderModule(V.dev, mod, NULL); return s; }
+    *v = *s; memset(v->mods, 0, sizeof v->mods); memset(v->frz, 0, sizeof v->frz);
+    v->vin = v->fout = NULL; v->img = NULL; v->tex = NULL; v->gslink = NULL; v->gs_claim = VK_NULL_HANDLE; v->memu_d = NULL; v->fs_ivar = NULL;
+    v->key = s->key ^ VKA_FIMAP_KEY_XOR; v->fs_flat = fl; v->fs_nopersp = np; v->mods[DMSH_VK_MOD_BASE] = mod;
+    pthread_mutex_lock(&g_mu);
+    if (s->fs_ivar && s->fs_ivar->fs_flat == fl && s->fs_ivar->fs_nopersp == np) {
+        have = s->fs_ivar; pthread_mutex_unlock(&g_mu); vk.vkDestroyShaderModule(V.dev, mod, NULL); free(v); return have;
+    }
+    s->fs_ivar = v;
+    pthread_mutex_unlock(&g_mu);
+    return v;
+}
 // The shaders of stage keys, each at its NVN stage; 0 = no library, a key the library lacks or a refused shader (nothing logged: the program's first draw says it)
 int vka_shaders_by_keys(const uint8_t md[6][8], unsigned n, vka_shader *sh[VKA_NSTAGE]) {
     pthread_mutex_lock(&g_mu); int ok = lib_load(); pthread_mutex_unlock(&g_mu);
@@ -1038,6 +1199,7 @@ int vka_shaders_by_keys(const uint8_t md[6][8], unsigned n, vka_shader *sh[VKA_N
         int st = vka_nvn_stage(en->stage);
         if (st < 0 || sh[st]) return 0;
         if (!(sh[st] = vka_shader_make(L, key))) return 0;   // PEANUTS: L
+        if (st == 1) sh[st] = fs_imap_resolve(sh[st]);
     }
     return 1;
 }
@@ -1088,6 +1250,7 @@ int vka_prog_shaders(const prog_t *p, vka_progsh *out) {
         if (st < 0) { out->bad |= VKA_BAD_MISSING; continue; }   // (vka_shlib_open refuses a stage past DMSH_VK_STAGE_MS)
         if (out->sh[st]) { static _Atomic int n; if (atomic_fetch_add(&n, 1) < 8) VRED("program serial %llu has two %s shaders (%016llx, %016llx): the second is used", (unsigned long long)p->serial, stage_name(en->stage), (unsigned long long)out->sh[st]->key, (unsigned long long)key); }
         out->sh[st] = vka_shader_make(L, key);   // PEANUTS: L
+        if (st == 1 && out->sh[st]) out->sh[st] = fs_imap_resolve(out->sh[st]);
         if (!out->sh[st]) out->bad |= 1u << st;
     }
     vka_prog_put(p->serial, out);
