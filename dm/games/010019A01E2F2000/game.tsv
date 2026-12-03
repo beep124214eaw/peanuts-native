@@ -1,0 +1,44 @@
+# Game profile of Metroid Prime 4: Beyond (Switch, base 1.0.0 = v0 and update 1.1.0 = v131072).
+# Retro Studios' engine (little-endian RFRM forms, 60-byte ADIR, Zstd-compressed MTRL and SNVN), SDK 19.3.13 / 19.3.15, NVN.
+# Memory layout verified from main's nninitStartup disassembly (binary search on SetMemoryHeapSize with sys_resource 0x0,
+# matching Metroid Prime Remastered and Donkey Kong Country: Tropical Freeze) and confirmed on Android (Turnip, v131072).
+# Format: see dm/games/README.md
+
+# ---- Identity ----
+title_id	010019A01E2F2000
+program_id	010019A01E2F2000
+
+# ---- App ----
+name	Metroid Prime 4: Beyond
+ipa	MetroidPrime4Beyond.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v0	1.0.0	main=e860cbed57b09346c2cb2130c483bb13	subsdk0=ca7f78a09c547c54beac3a33ed6bf364	sdk=7bba185a35ee9b4d0af66a4df910a823
+build	v131072	1.1.0	main=8275fbe1ec5191c279f3a943ad8524f4	subsdk0=9c8b2c03854ffda4e33614d6f42d4a64	sdk=0cc95d4d30133833d7df439a890414de
+package	v131072
+shader_versions	v131072
+
+# ---- Files ----
+# every module main imports from; subsdk0 is NintendoSDK_movie
+modules	main subsdk0 sdk
+romfs_marker	Preload/DuplicateData.pak
+zip_store	.arc:.pak:.patch
+
+# ---- Memory ----
+# no system resource: nninitStartup binary-searches SetMemoryHeapSize from 8 GB down (2 MiB step) and allocates a 16 MiB StandardAllocator block with AllocateMemoryBlock,
+# settling in the 4 GB layout's 3.25 GB heap region, as Metroid Prime Remastered and Donkey Kong Country: Tropical Freeze do.
+# Rewritten modules total ~47.4 MiB (below the default 64 MiB mem_used), so mem_used is omitted.
+mem_reserve	0x100000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+# the NPDM declares 0 MB of system resource: IsVirtualAddressMemoryEnabled is false, as on Horizon
+sys_resource	0x0
+
+# ---- Shader split ----
+shader_groups	/MaterialArchive.arc=material /Preload/=preload /Patch/=patch /UI/=ui /Worlds/=worlds
+shader_note	Metroid Prime 4: Beyond shaders
+
+# ---- Frame rate ----
+# Pending dynamic FPS control rows (30 / 40 / 45 / 60 / 90 / 120 fps for v131072 and v0).
