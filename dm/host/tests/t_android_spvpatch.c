@@ -580,7 +580,7 @@ int main(void) {
     }
     {   // PEANUTS begin: vka_spv_table_pool: the array at binding 2 over the table at byte 16 of the block at binding 1 becomes a sampler, its two reads go through the pool
         const vka_tabpool t = {2, 1, 16}; size_t tn = sizeof tab_frag / 4, tout = 0; int sites = 0;
-        uint32_t *x = vka_spv_table_pool(tab_frag, tn, &t, 1, 1, 0, 0xfffff, &tout, &sites, err, sizeof err);
+        uint32_t *x = vka_spv_table_pool(tab_frag, tn, &t, 1, 1, 0, 0xfffff, 0xfff, &tout, &sites, err, sizeof err);
         CHECK(x && sites == 2, "table array read through the pool: %d reads rewritten (%s)", sites, err);
         if (x) {
             uint32_t tv = 0, pool = 0, tvt = 0, samp = 0, rta = 0;
@@ -616,23 +616,29 @@ int main(void) {
             if (val && y) CHECK(validate(y, fn, "table through the pool, with feedback"), "valid SPIR-V with the feedback code");
             free(y); free(x);
         }
-        const vka_tabpool combined = {2, 1, 16, 1};
-        x = vka_spv_table_pool(tab_frag, tn, &combined, 1, 1, 0, 0xfffff, &tout, &sites, err, sizeof err);
-        CHECK(x && sites == 2, "combined handles: both texture and sampler come from the table (%s)", err);
+        const vka_tabpool combined = {.binding = 2, .ubo_binding = 1, .off = 16, .sampler_binding = 1, .step = 12};
+        x = vka_spv_table_pool(tab_frag, tn, &combined, 1, 1, 0, 0xfffff, 0xfff, &tout, &sites, err, sizeof err);
+        CHECK(x && sites == 2, "combined handles with 12-byte stride: both texture and sampler come from the table (%s)", err);
         if (x) {
-            uint32_t sp = 0; int reads = 0, marked = 0;
-            for (size_t i = 5; i < tout && (x[i] >> 16); i += x[i] >> 16)
+            uint32_t sp = 0; int reads = 0, marked = 0, clamped = 0;
+            uint32_t kmaxs = 0;
+            for (size_t i = 5; i < tout && (x[i] >> 16); i += x[i] >> 16) {
+                if ((x[i] & 0xffff) == 43 && (x[i] >> 16) == 4 && x[i + 3] == 0xfff) kmaxs = x[i + 2];
                 if ((x[i] & 0xffff) == 71 && (x[i] >> 16) == 4 && x[i+2] == 33 && x[i+3] == 1) {
                     for (size_t k = 5; k < tout && (x[k] >> 16); k += x[k] >> 16)
                         if ((x[k] & 0xffff) == 71 && (x[k] >> 16) == 4 && x[k+1] == x[i+1] && x[k+2] == 34 && x[k+3] == 1) sp = x[i+1];
                 }
-            for (size_t i = 5; i < tout && (x[i] >> 16); i += x[i] >> 16)
+            }
+            for (size_t i = 5; i < tout && (x[i] >> 16); i += x[i] >> 16) {
+                if ((x[i] & 0xffff) == 12 && (x[i] >> 16) == 7 && x[i + 4] == 38 && kmaxs && x[i + 6] == kmaxs) clamped++;
                 if ((x[i] & 0xffff) == 65 && x[i+3] == sp) {
                     reads++;
                     for (size_t k = 5; k < tout && (x[k] >> 16); k += x[k] >> 16)
                         if ((x[k] & 0xffff) == 71 && (x[k] >> 16) == 3 && x[k+1] == x[i+2] && x[k+2] == 5300) marked++;
                 }
-            CHECK(sp && reads == 2 && marked == 2, "both sampler reads use the non-uniform pool: %d reads, %d decorated", reads, marked);
+            }
+            CHECK(sp && reads == 2 && marked == 2 && clamped == 2, "both sampler reads clamped and use the non-uniform pool: %d reads, %d decorated, %d clamped", reads, marked, clamped);
+            CHECK(count_op(x, tout, 132) == 2, "12-byte stride emits OpIMul per access chain");
             if (val) CHECK(validate(x, tout, "combined handle table through both pools"), "valid combined-handle SPIR-V");
             int fs = 0, fe = 0; size_t fn = 0;
             uint32_t *y = vka_spv_pool_fb(x, tout, 1, 0, 2, 0, VKA_PFB_EARLY, 1, &fn, &fs, &fe, err, sizeof err);
@@ -640,10 +646,13 @@ int main(void) {
             if (val && y) CHECK(validate(y, fn, "combined handles with feedback"), "valid combined handles with feedback");
             free(y); free(x);
         }
+        CHECK(!vka_spv_table_pool(tab_frag, tn, &combined, 1, 1, 0, 0xfffff, 0, &tout, &sites, err, sizeof err) && err[0], "combined handles without sampler pool slots are refused");
+        const vka_tabpool bad_step = {.binding = 2, .ubo_binding = 1, .off = 16, .sampler_binding = 0, .step = 6};
+        CHECK(!vka_spv_table_pool(tab_frag, tn, &bad_step, 1, 1, 0, 0xfffff, 0xfff, &tout, &sites, err, sizeof err) && err[0], "unaligned stride is refused");
         const vka_tabpool none = {7, 1, 0}; err[0] = 0;
-        CHECK(!vka_spv_table_pool(tab_frag, tn, &none, 1, 1, 0, 0xfffff, &tout, &sites, err, sizeof err) && !err[0], "a module without the array is left alone, with no error");
+        CHECK(!vka_spv_table_pool(tab_frag, tn, &none, 1, 1, 0, 0xfffff, 0xfff, &tout, &sites, err, sizeof err) && !err[0], "a module without the array is left alone, with no error");
         const vka_tabpool past = {2, 1, 65536};
-        CHECK(!vka_spv_table_pool(tab_frag, tn, &past, 1, 1, 0, 0xfffff, &tout, &sites, err, sizeof err) && err[0], "a table past the end of its block is refused");
+        CHECK(!vka_spv_table_pool(tab_frag, tn, &past, 1, 1, 0, 0xfffff, 0xfff, &tout, &sites, err, sizeof err) && err[0], "a table past the end of its block is refused");
     }   // PEANUTS end
     {   // PEANUTS begin: vka_spv_quad_shfl: the three calls inside a quad become two quad swaps (horizontal, vertical) and a quad broadcast of lane 0, the call across quads stays
         size_t qn = sizeof QSHFL_FRAG / 4, qo = 0; int sites = 0; err[0] = 0;
