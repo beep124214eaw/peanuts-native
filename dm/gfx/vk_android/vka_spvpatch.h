@@ -55,9 +55,10 @@ uint32_t *vka_spv_input_remap(const uint32_t *w, size_t nw, uint64_t map, size_t
 // loads entry k's handle from the buffer and takes its texture ID's element of the pool's sampled images (set pool_set, binding pool_binding, IDs clamped to max_id).
 // A malloc'd copy (*out_nw words; *sites the element loads rewritten); NULL with err empty when the module reads none of the arrays, NULL with the reason in err when it
 // cannot be rewritten
-// sampler_binding: 0 keeps the fixed sampler; otherwise read each handle's sampler ID through this binding of pool_set.
-typedef struct { uint32_t binding, ubo_binding, off, sampler_binding; } vka_tabpool;
-uint32_t *vka_spv_table_pool(const uint32_t *w, size_t nw, const vka_tabpool *t, int nt, uint32_t pool_set, uint32_t pool_binding, uint32_t max_id, size_t *out_nw, int *sites, char *err, size_t errn);
+// sampler_binding: 0 keeps the fixed sampler; otherwise read each handle's sampler ID through this binding of pool_set (clamped to max_samp_id).
+// step: byte stride between entries (0 = 8; otherwise any 4-byte-aligned stride >= 4).
+typedef struct { uint32_t binding, ubo_binding, off, sampler_binding, step; } vka_tabpool;
+uint32_t *vka_spv_table_pool(const uint32_t *w, size_t nw, const vka_tabpool *t, int nt, uint32_t pool_set, uint32_t pool_binding, uint32_t max_id, uint32_t max_samp_id, size_t *out_nw, int *sites, char *err, size_t errn);
 // PEANUTS end
 
 // PEANUTS(upstream-candidate): preserve the rounding of arithmetic feeding a translated FragDepth store. NULL if no decorations are needed.
