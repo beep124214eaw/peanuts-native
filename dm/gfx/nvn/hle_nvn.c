@@ -1160,6 +1160,8 @@ void nvn_ctl_lens(const void *control, uint32_t *nctl, uint32_t *ncode) {
     memcpy(&own, c + 0x20, 4);
     *nctl = own >= 0x760 && own < 0x880 ? own : 0x880;
 }
+// The Android replay notes a Maxwell fragment shader's SPH interpolation map (vka_shader.c) where its key is hashed from live guest code
+__attribute__((weak)) void nvn_fs_imap_note(const uint8_t key[8], const void *control, const void *code, uint32_t ncode) { (void)key; (void)control; (void)code; (void)ncode; }
 static int keys_hash(const NVNshaderData *sd, int mapped, uint8_t out[8]) {
     uint32_t ncode = 0, nctl; void *mb; uint64_t mo;
     if (!sd->control) return 0;
@@ -1178,6 +1180,7 @@ static int keys_hash(const NVNshaderData *sd, int mapped, uint8_t out[8]) {
     } else plat_sha256_update(&hc, sd->control, nctl);
     if (code) plat_sha256_update(&hc, (const void *)(uintptr_t)sd->data, ncode);
     plat_sha256_final(md, &hc); memcpy(out, md, 8);
+    if (code && !nvn2_ctl(sd->control)) nvn_fs_imap_note(out, sd->control, (const void *)(uintptr_t)sd->data, ncode);
     return 1;
 }
 // PEANUTS: the Android replay notes what a shader's control section says it captures by transform feedback (vka_tf.c), where the shader's key is made: the section

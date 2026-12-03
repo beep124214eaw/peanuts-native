@@ -2058,3 +2058,254 @@ done:
 }
 #undef QX_OP
 // PEANUTS end
+
+// Fragment input arrays (vka_spv_fs_in_arrays, vka_spv_fs_imap): when a fragment shader dynamically indexes an input attribute, the translator collapses its inputs into one
+// Input vec4[N] array at Location 0, dropping per-location Flat / NoPerspective decorations from the Maxwell SPH interpolation map. Splitting the array restores exact
+// per-location interpolation; constant-indexed component chains read the element Input variable directly, and dynamic or whole-array reads go through a Private copy filled at entry.
+enum { FI_Name = 5, FI_MemberName = 6, FI_Line = 8, FI_ExtInst = 12, FI_EntryPoint = 15, FI_TypeInt = 21, FI_TypeFloat = 22, FI_TypeVector = 23, FI_TypeArray = 28,
+       FI_TypePointer = 32, FI_Constant = 43, FI_Function = 54, FI_Variable = 59, FI_Load = 61, FI_Store = 62, FI_AccessChain = 65, FI_InBoundsAccessChain = 66,
+       FI_Decorate = 71, FI_CompositeConstruct = 80, FI_Label = 248, FI_NoLine = 317, FI_DecorateId = 332, FI_DecorateString = 5632,
+       FI_DecBuiltIn = 11, FI_DecNoPerspective = 13, FI_DecFlat = 14, FI_DecCentroid = 16, FI_DecSample = 17, FI_DecLocation = 30,
+       FI_Input = 1, FI_Private = 6, FI_ExecFragment = 4 };
+typedef struct { uint32_t op, a, b, loc; uint8_t has_loc, builtin, interp; } fi_id;
+static fi_id *fi_ids(const uint32_t *w, size_t nw, size_t *first_fn, char *err, size_t errn) {
+    if (nw < 5 || w[0] != 0x07230203) { snprintf(err, errn, "not SPIR-V"); return NULL; }
+    uint32_t bound = w[3];
+    fi_id *t = bound && bound < (1u << 24) ? calloc(bound, sizeof *t) : NULL;
+    if (!t) { snprintf(err, errn, "bad bound %u", bound); return NULL; }
+    *first_fn = nw;
+    for (size_t i = 5; i < nw;) {
+        uint32_t op = w[i] & 0xffff, len = w[i] >> 16;
+        if (!len || len > nw - i) { free(t); snprintf(err, errn, "bad instruction at word %zu", i); return NULL; }
+        if (op == FI_Function) { *first_fn = i; break; }
+        fi_id *d = len >= 2 && w[i + 1] < bound ? &t[w[i + 1]] : NULL;
+        if (op == FI_Decorate && len >= 3 && d) {
+            if (w[i + 2] == FI_DecLocation && len >= 4) { d->loc = w[i + 3]; d->has_loc = 1; }
+            else if (w[i + 2] == FI_DecBuiltIn) d->builtin = 1;
+            else if (w[i + 2] == FI_DecFlat || w[i + 2] == FI_DecNoPerspective) d->interp = 1;
+        } else if ((op == FI_TypeInt || op == FI_TypeFloat || op == FI_TypeVector || op == FI_TypeArray || op == FI_TypePointer) && len >= 3 && d) {
+            d->op = op; d->a = w[i + 2]; d->b = len >= 4 ? w[i + 3] : 0;
+        } else if (op == FI_Constant && len == 4 && w[i + 2] < bound) {
+            fi_id *c = &t[w[i + 2]]; c->op = op; c->a = w[i + 1]; c->b = w[i + 3];
+        } else if (op == FI_Variable && len >= 4 && w[i + 2] < bound) {
+            fi_id *v = &t[w[i + 2]]; v->op = op; v->a = w[i + 1]; v->b = w[i + 3];
+        }
+        i += len;
+    }
+    return t;
+}
+static int fi_is_v4f(const fi_id *t, uint32_t bound, uint32_t id) {
+    if (id >= bound || t[id].op != FI_TypeVector || t[id].b != 4 || t[id].a >= bound) return 0;
+    return t[t[id].a].op == FI_TypeFloat && t[t[id].a].a == 32;
+}
+static uint32_t fi_len(const fi_id *t, uint32_t bound, uint32_t arr) {
+    if (arr >= bound || t[arr].op != FI_TypeArray || t[arr].b >= bound) return 0;
+    const fi_id *c = &t[t[arr].b];
+    if (c->op != FI_Constant || c->a >= bound || t[c->a].op != FI_TypeInt || t[c->a].a != 32) return 0;
+    return c->b >= 1 && c->b <= 32 ? c->b : 0;
+}
+static size_t fi_iface(const uint32_t *w, size_t i, uint32_t len) {
+    size_t k = i + 3;
+    while (k < i + len) { uint32_t x = w[k++]; if (!(x & 0xff) || !(x & 0xff00) || !(x & 0xff0000) || !(x & 0xff000000)) break; }
+    return k;
+}
+static uint32_t fi_elems(const fi_id *t, uint32_t bound, uint32_t v, uint32_t t_v4f) {
+    if (v >= bound || t[v].op != FI_Variable || t[v].b != FI_Input || !t[v].has_loc || t[v].builtin || t[v].a >= bound || t[t[v].a].op != FI_TypePointer) return 0;
+    uint32_t arr = t[t[v].a].b, n = fi_len(t, bound, arr);
+    return n && t_v4f && t[arr].a == t_v4f && t[v].loc + n <= 32 ? n : 0;
+}
+static int fi_const_index(const fi_id *t, uint32_t bound, uint32_t id, uint32_t limit, uint32_t *out) {
+    if (id >= bound || t[id].op != FI_Constant || t[id].a >= bound) return 0;
+    const fi_id *ty = &t[t[id].a];
+    if (ty->op != FI_TypeInt || ty->a != 32 || t[id].b >= limit) return 0;
+    *out = t[id].b;
+    return 1;
+}
+uint32_t vka_spv_fs_in_arrays(const uint32_t *w, size_t nw) {
+    size_t first_fn; char err[64]; fi_id *t = fi_ids(w, nw, &first_fn, err, sizeof err);
+    if (!t) return 0;
+    uint32_t bound = w[3], t_v4f = 0, mask = 0;
+    for (uint32_t id = 1; id < bound; id++) if (fi_is_v4f(t, bound, id)) { t_v4f = id; break; }
+    if (t_v4f) {
+        for (size_t i = 5; i < first_fn;) {
+            uint32_t op = w[i] & 0xffff, len = w[i] >> 16;
+            if (op == FI_EntryPoint && len >= 4 && w[i + 1] == FI_ExecFragment) {
+                for (size_t k = fi_iface(w, i, len); k < i + len; k++) {
+                    uint32_t v = w[k], n = v < bound && !t[v].interp ? fi_elems(t, bound, v, t_v4f) : 0;
+                    if (n) mask |= (n == 32 ? ~0u : (1u << n) - 1) << t[v].loc;
+                }
+                break;
+            }
+            i += len;
+        }
+    }
+    free(t);
+    return mask;
+}
+uint32_t *vka_spv_fs_imap(const uint32_t *w, size_t nw, uint32_t flat_mask, uint32_t nopersp_mask, size_t *out_nw, char *err, size_t errn) {
+#define FAIL(...) do { snprintf(err, errn, __VA_ARGS__); goto fail; } while (0)
+    err[0] = 0;
+    if (!(flat_mask | nopersp_mask)) return NULL;
+    if (flat_mask & nopersp_mask) { snprintf(err, errn, "overlapping flat and noperspective masks"); return NULL; }
+    size_t first_fn; vec_t o = {0};
+    typedef struct { uint32_t el, p, priv, mkpriv; uint8_t in_iface, need_copy, priv_ptr; } fi_new;
+    fi_new *nv = NULL;
+    fi_id *t = fi_ids(w, nw, &first_fn, err, errn);
+    if (!t) return NULL;
+    uint32_t bound = w[3], nb = bound, t_v4f = 0, p_in_v4f = 0, mk_p = 0, entry = 0, v14 = w[1] >= 0x00010400;
+    for (uint32_t id = 1; id < bound; id++) if (fi_is_v4f(t, bound, id)) { t_v4f = id; break; }
+    for (uint32_t id = 1; id < bound && t_v4f; id++) if (t[id].op == FI_TypePointer && t[id].a == FI_Input && t[id].b == t_v4f) p_in_v4f = id;
+    if (!(nv = calloc(bound, sizeof *nv))) FAIL("out of memory");
+    for (size_t i = 5; i < first_fn && !entry;) {
+        uint32_t op = w[i] & 0xffff, len = w[i] >> 16;
+        if (op == FI_EntryPoint && len >= 4 && w[i + 1] == FI_ExecFragment) {
+            entry = w[i + 2];
+            for (size_t k = fi_iface(w, i, len); k < i + len; k++) if (w[k] < bound) nv[w[k]].in_iface = 1;
+        }
+        i += len;
+    }
+    if (!t_v4f || !entry) { free(t); free(nv); return NULL; }
+    for (uint32_t id = 1; id < bound; id++) if (t[id].op == FI_TypePointer && t[id].a == FI_Private && t[id].b < bound) nv[t[id].b].priv = id;
+    uint32_t cand = 0;
+    for (uint32_t id = 1; id < bound; id++) {
+        if (!nv[id].in_iface || t[id].interp) continue;
+        uint32_t n = fi_elems(t, bound, id, t_v4f);
+        if (!n) continue;
+        uint32_t span = (n == 32 ? ~0u : (1u << n) - 1) << t[id].loc;
+        if ((flat_mask | nopersp_mask) & span) { nv[id].el = 1; cand |= span; }
+    }
+    if (!cand) { free(t); free(nv); return NULL; }
+    // Constant-indexed chains with a component index read the element Input variable directly; dynamic chains, whole-element chains, and whole-array loads read a Private copy
+    int changed = 1;
+    for (int pass = 0; pass < 8 && changed; pass++) {
+        changed = 0;
+        for (size_t i = first_fn; i < nw;) {
+            uint32_t op = w[i] & 0xffff, len = w[i] >> 16;
+            if (!len || len > nw - i) FAIL("bad instruction at word %zu", i);
+            for (uint32_t k = 1; k < len; k++) {
+                uint32_t x = w[i + k];
+                if (x >= bound || (!nv[x].el && !nv[x].priv_ptr) || (op == FI_ExtInst && k == 4)) continue;
+                if (k == 2 && (op == FI_AccessChain || op == FI_InBoundsAccessChain) && nv[x].priv_ptr) continue;   // own result id on later passes
+                int chain = (op == FI_AccessChain || op == FI_InBoundsAccessChain) && k == 3 && len >= 5 && w[i + 1] < bound && t[w[i + 1]].op == FI_TypePointer
+                            && t[w[i + 1]].a == FI_Input && t[w[i + 1]].b < bound && w[i + 2] < bound;
+                if (nv[x].el) {
+                    if (chain) {
+                        uint32_t c = 0;
+                        if (!(len >= 6 && fi_const_index(t, bound, w[i + 4], fi_elems(t, bound, x, t_v4f), &c))) {
+                            nv[x].need_copy = 1;
+                            if (!nv[w[i + 2]].priv_ptr) { nv[w[i + 2]].priv_ptr = 1; changed = 1; }
+                            uint32_t pt = t[w[i + 1]].b; if (!nv[pt].priv) nv[pt].priv = nv[pt].mkpriv = 1;
+                        }
+                    } else if (op == FI_Load && k == 3 && len >= 4) {
+                        nv[x].need_copy = 1;
+                    } else {
+                        FAIL("opcode %u uses the fragment input array at location %u", op, t[x].loc);
+                    }
+                } else {
+                    if (chain) {
+                        if (!nv[w[i + 2]].priv_ptr) { nv[w[i + 2]].priv_ptr = 1; changed = 1; }
+                        uint32_t pt = t[w[i + 1]].b; if (!nv[pt].priv) nv[pt].priv = nv[pt].mkpriv = 1;
+                    } else if (!(op == FI_Load && k == 3 && len >= 4)) {
+                        FAIL("opcode %u uses a pointer into a split fragment input array", op);
+                    }
+                }
+            }
+            i += len;
+        }
+    }
+    if (changed) FAIL("deeply nested access chain into fragment input array");
+    if (!p_in_v4f) p_in_v4f = mk_p = nb++;
+    int any_copy = 0;
+    for (uint32_t id = 1; id < bound; id++) if (nv[id].el) {
+        uint32_t arr = t[t[id].a].b; nv[id].el = nb; nb += fi_elems(t, bound, id, t_v4f);
+        if (nv[id].need_copy) { nv[id].p = nb++; any_copy = 1; if (!nv[arr].priv) nv[arr].priv = nv[arr].mkpriv = 1; }
+    }
+    for (uint32_t id = 1; id < bound; id++) if (nv[id].mkpriv) nv[id].priv = nb++;
+    if (!put_n(&o, w, 5)) FAIL("out of memory");
+    int fill = 0;
+    for (size_t i = 5; i < nw;) {
+        uint32_t op = w[i] & 0xffff, len = w[i] >> 16; const uint32_t *in = w + i; size_t at = o.n;
+        if (i == first_fn) {
+            if (mk_p) { uint32_t x[4] = {4u << 16 | FI_TypePointer, mk_p, FI_Input, t_v4f}; if (!put_n(&o, x, 4)) FAIL("out of memory"); }
+            for (uint32_t v = 1; v < bound; v++) if (nv[v].el) {
+                uint32_t arr = t[t[v].a].b, m = fi_elems(t, bound, v, t_v4f);
+                for (uint32_t e = 0; e < m; e++) { uint32_t x[4] = {4u << 16 | FI_Variable, p_in_v4f, nv[v].el + e, FI_Input}; if (!put_n(&o, x, 4)) FAIL("out of memory"); }
+                if (nv[v].p) { uint32_t x[4] = {4u << 16 | FI_Variable, nv[arr].priv, nv[v].p, FI_Private}; if (!put_n(&o, x, 4)) FAIL("out of memory"); }
+            }
+            at = o.n;
+        }
+        if (any_copy && fill == 2 && op != FI_Variable && op != FI_Line && op != FI_NoLine) {
+            for (uint32_t id = 1; id < bound; id++) if (nv[id].p) {
+                uint32_t n = fi_elems(t, bound, id, t_v4f), arr = t[t[id].a].b, cc = nb + n;
+                for (uint32_t e = 0; e < n; e++) { uint32_t x[4] = {4u << 16 | FI_Load, t_v4f, nb + e, nv[id].el + e}; if (!put_n(&o, x, 4)) FAIL("out of memory"); }
+                uint32_t x[3] = {(3 + n) << 16 | FI_CompositeConstruct, arr, cc};
+                if (!put_n(&o, x, 3)) FAIL("out of memory");
+                for (uint32_t e = 0; e < n; e++) if (!put(&o, nb + e)) FAIL("out of memory");
+                uint32_t s[3] = {3u << 16 | FI_Store, nv[id].p, cc}; if (!put_n(&o, s, 3)) FAIL("out of memory");
+                nb = cc + 1;
+            }
+            fill = 3; at = o.n;
+        }
+        uint32_t tgt = len >= 2 && in[1] < bound && nv[in[1]].el ? in[1] : 0, n = tgt ? fi_elems(t, bound, tgt, t_v4f) : 0;
+        if (op == FI_EntryPoint && len >= 4) {
+            size_t k = fi_iface(w, i, len);
+            if (!put_n(&o, in, k - i)) FAIL("out of memory");
+            for (; k < i + len; k++) {
+                uint32_t x = w[k];
+                if (x < bound && nv[x].el) {
+                    uint32_t m = fi_elems(t, bound, x, t_v4f);
+                    for (uint32_t e = 0; e < m; e++) if (!put(&o, nv[x].el + e)) FAIL("out of memory");
+                    if (v14 && nv[x].p && !put(&o, nv[x].p)) FAIL("out of memory");
+                } else if (!put(&o, x)) FAIL("out of memory");
+            }
+            o.w[at] = (uint32_t)(o.n - at) << 16 | op;
+        } else if ((op == FI_Name || op == FI_MemberName) && tgt) {
+        } else if ((op == FI_Decorate || op == FI_DecorateId || op == FI_DecorateString) && tgt) {
+            int sample_qual = op == FI_Decorate && len >= 3 && (in[2] == FI_DecCentroid || in[2] == FI_DecSample);
+            for (uint32_t e = 0; e < n; e++) {
+                uint32_t eloc = t[tgt].loc + e;
+                if (sample_qual && eloc < 32 && (flat_mask >> eloc & 1)) continue;   // SPIR-V forbids Flat with Centroid or Sample
+                size_t d = o.n;
+                if (!put_n(&o, in, len)) FAIL("out of memory");
+                o.w[d + 1] = nv[tgt].el + e;
+                if (op == FI_Decorate && len >= 4 && in[2] == FI_DecLocation) {
+                    uint32_t loc = in[3] + e;
+                    o.w[d + 3] = loc;
+                    if (loc < 32 && (flat_mask >> loc & 1)) { uint32_t fd[3] = {3u << 16 | FI_Decorate, nv[tgt].el + e, FI_DecFlat}; if (!put_n(&o, fd, 3)) FAIL("out of memory"); }
+                    else if (loc < 32 && (nopersp_mask >> loc & 1)) { uint32_t nd[3] = {3u << 16 | FI_Decorate, nv[tgt].el + e, FI_DecNoPerspective}; if (!put_n(&o, nd, 3)) FAIL("out of memory"); }
+                }
+            }
+        } else if (op == FI_Variable && len >= 4 && i < first_fn && in[2] < bound && nv[in[2]].el) {
+        } else if ((op == FI_AccessChain || op == FI_InBoundsAccessChain) && len >= 5 && in[3] < bound && (nv[in[3]].el || nv[in[3]].priv_ptr)) {
+            uint32_t c = 0;
+            if (nv[in[3]].el && len >= 6 && fi_const_index(t, bound, in[4], fi_elems(t, bound, in[3], t_v4f), &c)) {
+                uint32_t hdr[4] = {(len - 1) << 16 | op, in[1], in[2], nv[in[3]].el + c};
+                if (!put_n(&o, hdr, 4) || !put_n(&o, in + 5, len - 5)) FAIL("out of memory");
+            } else {
+                if (!put_n(&o, in, len)) FAIL("out of memory");
+                o.w[at + 1] = nv[t[in[1]].b].priv;
+                if (nv[in[3]].el) o.w[at + 3] = nv[in[3]].p;
+            }
+        } else if (op == FI_Load && len >= 4 && in[3] < bound && nv[in[3]].p) {
+            if (!put_n(&o, in, len)) FAIL("out of memory");
+            o.w[at + 3] = nv[in[3]].p;
+        } else {
+            if (!put_n(&o, in, len)) FAIL("out of memory");
+            if (op == FI_TypePointer && len >= 4 && i < first_fn && in[2] == FI_Input && in[3] < bound && nv[in[3]].mkpriv) {
+                uint32_t x[4] = {4u << 16 | FI_TypePointer, nv[in[3]].priv, FI_Private, in[3]}; if (!put_n(&o, x, 4)) FAIL("out of memory"); nv[in[3]].mkpriv = 0;
+            }
+            if (op == FI_Function && len >= 5 && in[2] == entry && !fill) fill = 1;
+            else if (op == FI_Label && fill == 1) fill = 2;
+        }
+        i += len;
+    }
+    if (any_copy && fill != 3) FAIL("the entry point's function has no body");
+    for (uint32_t id = 1; id < bound; id++) if (nv[id].mkpriv) FAIL("type %u has no Input pointer to place a Private pointer after", id);
+    o.w[3] = nb;
+    free(t); free(nv);
+    *out_nw = o.n; return o.w;
+fail:
+    free(t); free(nv); free(o.w);
+    return NULL;
+#undef FAIL
+}
