@@ -306,6 +306,94 @@ static void oq_done(const pop *o, uint64_t ticks) {   // post_run, after the fen
     }
     pthread_mutex_unlock(&g_oq_mu);
 }
+// Transform feedback primitive queries (NVN_COUNTER_TYPE_TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN = 0xe, NVN_COUNTER_TYPE_PRIMITIVES_GENERATED = 0xd):
+// one VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT query on stream 0 returns {primitivesWritten, primitivesNeeded} (matching 0xe and 0xd 1-to-1)
+enum { TFQ_N = 1024, TFQ_RB = 64 };
+static struct { VkQueryPool pool; PFN_vkResetQueryPool hreset; PFN_vkGetQueryPoolResults get; } TFQ;
+static int g_tfq = -1, g_tfq_count, g_tfq_fresh, g_tfq_open;
+static uint64_t g_tfq_head, g_tfq_seg0;
+static _Atomic uint64_t g_tfq_ready;
+static uint64_t g_tfq_acc[2]; static pthread_mutex_t g_tfq_mu = PTHREAD_MUTEX_INITIALIZER;   // [0]: 0xe written, [1]: 0xd generated
+static int tfq_on(void) {
+    if (g_tfq >= 0) return g_tfq;
+    g_tfq = 0;
+    if (!V.xfb || !vka_ok()) return 0;
+    VkPhysicalDeviceVulkan12Features f12 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
+    VkPhysicalDeviceFeatures2 f2 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &f12};
+    vk.vkGetPhysicalDeviceFeatures2(V.pd, &f2);
+    VkPhysicalDeviceTransformFeedbackPropertiesEXT tp = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TRANSFORM_FEEDBACK_PROPERTIES_EXT};
+    VkPhysicalDeviceProperties2 p2 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &tp};
+    vk.vkGetPhysicalDeviceProperties2(V.pd, &p2);
+    TFQ.hreset = (PFN_vkResetQueryPool)vk.vkGetDeviceProcAddr(V.dev, "vkResetQueryPool");
+    TFQ.get = (PFN_vkGetQueryPoolResults)vk.vkGetDeviceProcAddr(V.dev, "vkGetQueryPoolResults");
+    PFN_vkCreateQueryPool create = (PFN_vkCreateQueryPool)vk.vkGetDeviceProcAddr(V.dev, "vkCreateQueryPool");
+    if (!f12.hostQueryReset || !tp.transformFeedbackQueries || !TFQ.hreset || !TFQ.get || !create || !vk.vkCmdBeginQuery || !vk.vkCmdEndQuery) {
+        VRED_ONCE("transform feedback queries: device lacks transformFeedbackQueries (%d) or hostQueryReset (%d)", tp.transformFeedbackQueries, f12.hostQueryReset);
+        return 0;
+    }
+    VkQueryPoolCreateInfo ci = {VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, .queryType = VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT, .queryCount = TFQ_N};
+    VkResult r = create(V.dev, &ci, NULL, &TFQ.pool);
+    if (r) { TFQ.pool = VK_NULL_HANDLE; VRED_ONCE("transform feedback queries: vkCreateQueryPool %d", r); return 0; }
+    TFQ.hreset(V.dev, TFQ.pool, 0, TFQ_N); atomic_store(&g_tfq_ready, TFQ_N);
+    VLOG("transform feedback queries: counted on the GPU (VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT, ring of %d)", TFQ_N);
+    return g_tfq = 1;
+}
+static void tfq_close(void) { if (g_tfq_open) { g_tfq_open = 0; vk.vkCmdEndQuery(g_cb, TFQ.pool, (uint32_t)((g_tfq_head - 1) % TFQ_N)); vka_draw_run_break(); } }
+void vka_tfq_pass_end(void) { tfq_close(); }
+void vka_tfq_draw(void) {
+    if (!g_tfq_count || g_tfq_open || !g_cb) return;
+    uint64_t ready = atomic_load_explicit(&g_tfq_ready, memory_order_acquire);
+    if (g_tfq_head >= ready) return;
+    vk.vkCmdBeginQuery(g_cb, TFQ.pool, (uint32_t)(g_tfq_head % TFQ_N), 0); g_tfq_head++; g_tfq_open = 1;
+}
+static void tfq_reset(uint64_t type) {
+    if (!tfq_on()) return;
+    tfq_close(); vka_draw_run_break();
+    if (g_cb && (g_tfq_head > g_tfq_seg0 || g_tfq_fresh)) {
+        post((pop){7, (uint32_t)g_tfq_fresh, 0, 0, 0, g_tfq_seg0, g_tfq_head});
+        g_tfq_seg0 = g_tfq_head; g_tfq_fresh = 0;
+    }
+    g_tfq_fresh |= (type == NVN_COUNTER_TYPE_TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN ? 1 : 2);
+    g_tfq_count = 1;
+}
+static int tfq_report(uint64_t ad, uint32_t t) {
+    if (!tfq_on() || !g_tfq_count || !g_cb) return 0;
+    tfq_close(); vka_draw_run_break();
+    post((pop){7, (uint32_t)g_tfq_fresh, 0, t, ad, g_tfq_seg0, g_tfq_head});
+    g_tfq_seg0 = g_tfq_head; g_tfq_fresh = 0;
+    return 1;
+}
+static void tfq_flush(void) {
+    if (!g_tfq_count || !g_cb) return;
+    tfq_close();
+    if (g_tfq_head > g_tfq_seg0 || g_tfq_fresh) {
+        post((pop){7, (uint32_t)g_tfq_fresh, 0, 0, 0, g_tfq_seg0, g_tfq_head});
+        g_tfq_seg0 = g_tfq_head; g_tfq_fresh = 0;
+    }
+}
+static void tfq_done(const pop *o, uint64_t ticks) {
+    pthread_mutex_lock(&g_tfq_mu);
+    uint64_t wsum = 0, nsum = 0, r[3 * TFQ_RB];
+    for (uint64_t q = o->q0; q < o->q1;) {
+        uint32_t s = (uint32_t)(q % TFQ_N), k = (uint32_t)(o->q1 - q < TFQ_N - s ? o->q1 - q : TFQ_N - s); if (k > TFQ_RB) k = TFQ_RB;
+        memset(r, 0, 24 * (size_t)k);
+        VkResult e = TFQ.get(V.dev, TFQ.pool, s, k, 24 * (size_t)k, r, 24, VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT);
+        for (uint32_t i = 0; i < k; i++) if (e >= 0 && r[3 * i + 2]) { wsum += r[3 * i]; nsum += r[3 * i + 1]; }
+        q += k;
+    }
+    if (o->mode & 1) g_tfq_acc[0] = 0;
+    if (o->mode & 2) g_tfq_acc[1] = 0;
+    g_tfq_acc[0] += wsum; g_tfq_acc[1] += nsum;
+    if (o->addr) {
+        uint64_t val = o->type == NVN_COUNTER_TYPE_PRIMITIVES_GENERATED ? g_tfq_acc[1] : g_tfq_acc[0];
+        uint64_t rec[2] = {val, ticks}; memcpy((void *)(uintptr_t)o->addr, rec, sizeof rec);
+    }
+    if (o->q1 > o->q0) {
+        for (uint64_t q = o->q0; q < o->q1;) { uint32_t s = (uint32_t)(q % TFQ_N), k = (uint32_t)(o->q1 - q < TFQ_N - s ? o->q1 - q : TFQ_N - s); TFQ.hreset(V.dev, TFQ.pool, s, k); q += k; }
+        atomic_store_explicit(&g_tfq_ready, o->q1 + TFQ_N, memory_order_release);
+    }
+    pthread_mutex_unlock(&g_tfq_mu);
+}
 static void oq_stats(char *b, size_t n, double frames) {   // every 300 frames with the replay statistics (no line while the game resets and reports none)
     static uint64_t r0, p0, c0, q0, f0, s0, u0, z0;
     uint64_t un = atomic_load(&g_oqs_unav), ze = atomic_load(&g_oqs_zero);
@@ -350,7 +438,7 @@ static uint64_t sh_get(uint32_t qi, uint32_t use, PFN_vkGetQueryPoolResults get)
 }
 static void post_run(void *ops_, int n) {   // the completion thread, in submission order, before the fence reads as done
     pop *ops = ops_;
-    for (int i = 0; i < n; i++) if (ops[i].kind < 1 || ops[i].kind > 6) {   // (diagnostic: an op array that is not one, see vka_dev.c's checks of the post records)
+    for (int i = 0; i < n; i++) if (ops[i].kind < 1 || ops[i].kind > 7) {   // (diagnostic: an op array that is not one, see vka_dev.c's checks of the post records)
         static _Atomic int k; if (atomic_fetch_add(&k, 1) < 8) VRED("completion effects: op %d of %d has kind %d (address %#llx): not an op array (freed or overwritten); its effects are dropped (not freed)",
                                                                    i, n, ops[i].kind, (unsigned long long)ops[i].addr);
         return;
@@ -378,6 +466,7 @@ static void post_run(void *ops_, int n) {   // the completion thread, in submiss
     for (int i = 0, q = 0; i < n; i++) {
         if (ops[i].kind == 4) { atomic_store(&g_rc_done, ops[i].addr); continue; }   // DM_VK_RC_LOG: this submission's reports up to here are written
         if (ops[i].kind == 5 || ops[i].kind == 6) { oq_done(&ops[i], ticks); continue; }   // a counted samples-passed report, queries given back (Occlusion queries)
+        if (ops[i].kind == 7) { tfq_done(&ops[i], ticks); continue; }   // transform feedback stream 0 primitive queries (0xd / 0xe)
         if (ops[i].kind == 3) {   // the frame's span to here (the adaptive GPU clock floor)
             uint64_t f = ops[i].addr; unsigned k = f % 64;
             vka_floor_done(ops[i].v);
@@ -736,11 +825,11 @@ static uint64_t sub_commit(uint64_t reserved, int has_sig, uint64_t signal) {
     vka_draw_peek_commit(fence);   // DM_VK_SB_PEEK: this submission's storage buffers, read again once it has completed
     int tail = 0;   // counted for the tail floor (DM_VK_GPU_FLOOR_AUTO=2): given back by the span op when it completes
     if (g_cb && g_stat_draws > g_sub_draws0) { int vka_floor_tail_add(void); tail = vka_floor_tail_add(); post((pop){3, 0, (uint32_t)tail, 0, g_job_frame_set ? g_job_frame : g_frame}); }   // the frame's span at the end of this submission with draws (post_run)
+    if (g_cb) { vka_rp_end(); tfq_flush(); }   // close pass and post submission-end TF query flush before snapshotting g_post
     pop *ops = g_npost ? malloc((size_t)g_npost * sizeof *ops) : NULL; if (ops) memcpy(ops, g_post, (size_t)g_npost * sizeof *ops);
     int n = g_npost; g_npost = 0;
     ops = carry_take(fence, signal, ops, &n);
     if (!g_cb) { if (signal) vka_fence_cpu(signal, ops, n, post_run); else free(ops); return fence; }
-    vka_rp_end();
     vka_ub_flush();   // PEANUTS: flush outside-pass deferred inline uniform updates before submission end
     if (VKA_ENV("DM_VK_PARTLOG", 0) && g_nx) { char zb[400]; vka_rp_zstats(zb, sizeof zb); VLOG("last part of the submission of frame %llu: %llu draws%s", (unsigned long long)g_frame, (unsigned long long)(g_stat_draws - g_chunk_d0), zb); }
     vka_disp_settle(g_cb);   // the submission's last dispatches before the steps below and the next submission's (vka_draw.c "Dispatch order")
@@ -1884,7 +1973,8 @@ static int exec(const uint8_t *p, int depth) {   // 1: parked at a wait (g_pk ho
                 if (!vka_enc_call(seg_write, &w, sizeof w)) seg_write(&w);
                 vka_rp_note_ts();
             }
-            int counted = t == NVN_COUNTER_TYPE_SAMPLES_PASSED && oq_report(ad, (uint32_t)t);   // (Occlusion queries: its record is written by oq_done)
+            int counted = (t == NVN_COUNTER_TYPE_SAMPLES_PASSED && oq_report(ad, (uint32_t)t)) ||
+                          ((t == NVN_COUNTER_TYPE_TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN || t == NVN_COUNTER_TYPE_PRIMITIVES_GENERATED) && tfq_report(ad, (uint32_t)t));
             if (q) g_slot_nq[g_sq_base / SEGQ] = g_sq_n;
             if (!counted) post((pop){2, 0, q, (uint32_t)t, ad, q ? atomic_load(&g_slot_use[g_sq_base / SEGQ]) : 0});
             if (DM_GAME_RENDER_COND) rc_note(ad, t == NVN_COUNTER_TYPE_TIMESTAMP || t == NVN_COUNTER_TYPE_TIMESTAMP_TOP ? RCK_TS : counted ? RCK_OQ : RCK_CONST);
@@ -1896,7 +1986,7 @@ static int exec(const uint8_t *p, int depth) {   // 1: parked at a wait (g_pk ho
             if (rc->mode >= 2) S.rc_skip = rc->mode == 3;
             else { uint64_t x, y; int known = rc_known(rc->addr, &x) && rc_known(rc->addr + 16, &y); S.rc_skip = known && (rc->mode ? x == y : x != y); }
             break; }
-        case OP_RESET_COUNTER: { uint64_t t; memcpy(&t, a, 8); if (t == NVN_COUNTER_TYPE_SAMPLES_PASSED) oq_reset(); break; }
+        case OP_RESET_COUNTER: { uint64_t t; memcpy(&t, a, 8); if (t == NVN_COUNTER_TYPE_SAMPLES_PASSED) oq_reset(); else if (t == NVN_COUNTER_TYPE_TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN || t == NVN_COUNTER_TYPE_PRIMITIVES_GENERATED) tfq_reset(t); break; }
         case OP_CLEAR_BUF: mdx_write(); if (g_cb) { const p_clear_buf *cb = a; vka_rw_pre(g_cb); buf_fill(cb->addr, cb->size, cb->value); vka_barrier(g_cb); vka_rw_point(g_cb, 'f', 0, cb->value, cb->addr); } break;
         case OP_COPY_B2B: mdx_write(); if (g_cb) { uint64_t s_, d, n; memcpy(&s_, a, 8); memcpy(&d, (const uint8_t *)a + 8, 8); memcpy(&n, (const uint8_t *)a + 16, 8); vka_rw_pre(g_cb); buf_copy(s_, d, n); vka_barrier(g_cb); vka_rw_point(g_cb, 'c', 0, s_, d); } break;
         case OP_UPDATE_UB: mdx_write(); g_n_ub++; if (g_cb) { uint64_t d, n; memcpy(&d, a, 8); memcpy(&n, (const uint8_t *)a + 8, 8); if (!n) break; /* PEANUTS */ if (!vka_rp_ub_defer(d, n, (const uint8_t *)a + 16)) { vka_rp_end(); vka_ub_flush(); vka_disp_settle(g_cb); /* PEANUTS: flush outside-pass UBs and settle dispatches before fallback */ vka_rw_pre(g_cb); buf_update((const uint8_t *)a + 16, d, n); vka_barrier(g_cb); vka_rw_point(g_cb, 'u', 0, n, d); } } break;

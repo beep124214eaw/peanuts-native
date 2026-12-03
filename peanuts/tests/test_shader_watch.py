@@ -191,7 +191,7 @@ class OffMeansOff(unittest.TestCase):
         learned = body(t, 'vka_shader *vka_tf_learned(vka_shader *s, const vka_tf_layout *lay)')
         self.assertIn('if (!V.xfb || !s || !s->e) return NULL;', learned.splitlines()[1])
         self.assertEqual(t.count('.learned = 1;'), 1)   # only vka_tf_learned makes one
-        self.assertIn('!g_var[i].dead', body(t, 'void vka_tf_prep('))
+        self.assertIn('!g_var[i].dead', body(t, 'int vka_tf_prep('))
 
     def test_marked(self):
         # the functions sit in one PEANUTS block; every other line that uses them carries a PEANUTS marker or sits in a PEANUTS span

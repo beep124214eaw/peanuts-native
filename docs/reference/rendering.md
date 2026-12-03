@@ -1133,6 +1133,15 @@ The replay on Metal (`dm/gfx/nvn/nvn_mtl.m`) and the Vulkan and OpenGL layers. E
 
 - **Found on:** [Xenoblade Chronicles 3](../../dm/games/010074F013262000/README.md#files-and-shaders): effect vertex and geometry programs use interleaved outputs, including eleven outputs in a 172-byte stream, and draw from saved feedback counts.
 
+### Transform feedback from a geometry shader (Android)
+
+- **Symptom:** (Android, Vulkan) `[RED] vk: transform feedback from a geometry or tessellation stage: not captured`, then `[RED] vk: transform feedback not captured (the reason is logged once, above): the draw is skipped`. What the game draws from the feedback buffers is missing or stale. A `ReportCounter` of PRIMITIVES_GENERATED (0xd) or TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN (0xe) wrote no count from the GPU.
+- **Cause:** the Android capture (`vka_tf.c`, `vka_tf_spv.c` `vka_spv_xfb`) rewrote vertex shaders only, with Xfb decorations and the stores before each return of the entry point. A geometry shader writes a vertex at each `OpEmitVertex`, a variable number a draw, so the replay's own count of vertices times stride did not apply either.
+- **Fix:** `vka_spv_xfb` also takes a geometry entry point. It puts the output stores before each `OpEmitVertex`, and before each `OpEmitStreamVertex` whose stream is the constant 0; other streams are not captured. A geometry shader captures directly into the game's buffers in placed guest memory, whose buffers get `VK_BUFFER_USAGE_TRANSFORM_FEEDBACK_BUFFER_BIT_EXT` when transform feedback is on (`vka_mem.c`). A GPU counter buffer carries the offsets from draw to draw and goes to the game's control buffer at End and Pause. Single direct, expanded and single indirect draws capture; multi-draw indirect does not. A capture variant gets no geometry fill (`gs_fill`). Counters 0xd and 0xe come from a stream-0 `VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT` query ({written, needed}), flushed at the end of each submission.
+- **Measured (2026-12-04, Metroid Prime 4: Beyond (010019A01E2F2000), Turnip Gen8 V39, HONOR PNM-AN10):** `transform feedback: geometry shader 85c94cb923e6b4cf captures 4 + 0 + 0 + 0 outputs into buffers of stride 44 / 0 / 0 / 0` and `capture 4: geometry shader 85c94cb923e6b4cf direct into placed guest RAM (mask 0x1)` in three sessions. There was no red transform feedback line; one session of 2026-11-26 had 2 and 8.
+- **Check:** `t_android_tf` (geometry modules with `OpEmitVertex` and with `OpEmitStreamVertex` on stream 0, stream 1 and an `OpConstantNull` stream 0; a module that emits on stream 1 only is refused; spirv-val).
+- **Found on:** Metroid Prime 4: Beyond (010019A01E2F2000).
+
 ### Geometry-shader draws encoded a run at a time
 
 - **Symptom:** a scene drawn with a geometry shader per mesh runs at 5 to 15 fps on the Mac, with the submitting thread or the GPU taking most of the frame.
