@@ -735,6 +735,8 @@ void vka_draw_stats(uint64_t *draws, uint64_t *skipped, uint64_t *dispatches, ui
 void vka_draw_run_break(void);   // an instanced run (DM_VK_INSTANCE) is not extended past this point (an occlusion query boundary)
 void vka_oq_draw(void);          // vka_exec.c Occlusion queries: a draw about to be recorded in the open pass (begins a query while counting)
 void vka_oq_pass_end(void);      // the open pass ends, or a clear is recorded inside it: its query ends
+void vka_tfq_draw(void);         // transform feedback stream 0 primitive queries (NVN counters 0xd / 0xe)
+void vka_tfq_pass_end(void);     // end active transform feedback stream query at pass end
 int vka_is_ndve_key(uint64_t k);
 
 // ---------- Present (vka_present.c) ----------
