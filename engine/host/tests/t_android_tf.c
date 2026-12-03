@@ -82,6 +82,82 @@ static void t_rewrite(int val) {
     cut[3] = 4; o = vka_spv_xfb(cut, n, &L, 16, &on, err, sizeof err); free(o);   // ids past the bound: not read out of range
     free(cut);
 }
+// Geometry shader XFB tests: OpEmitVertex (2 emits) and OpEmitStreamVertex (stream 0 captured, stream 1 ignored, stream 0 via OpConstantNull, stream-1-only refused)
+static const uint32_t SPV_GS_BASIC[125] = {
+    0x07230203u, 0x00010600u, 0x000d000au, 0x00000014u, 0x00000000u, 0x00020011u, 0x00000002u, 0x0006000bu,
+    0x00000001u, 0x4c534c47u, 0x6474732eu, 0x3035342eu, 0x00000000u, 0x0003000eu, 0x00000000u, 0x00000001u,
+    0x0006000fu, 0x00000003u, 0x00000004u, 0x6e69616du, 0x00000000u, 0x00000009u, 0x00030010u, 0x00000004u,
+    0x00000013u, 0x00040010u, 0x00000004u, 0x00000000u, 0x00000001u, 0x00030010u, 0x00000004u, 0x0000001bu,
+    0x00040010u, 0x00000004u, 0x0000001au, 0x00000002u, 0x00040047u, 0x00000009u, 0x0000001eu, 0x00000000u,
+    0x00020013u, 0x00000002u, 0x00030021u, 0x00000003u, 0x00000002u, 0x00030016u, 0x00000006u, 0x00000020u,
+    0x00040017u, 0x00000007u, 0x00000006u, 0x00000004u, 0x00040020u, 0x00000008u, 0x00000003u, 0x00000007u,
+    0x0004003bu, 0x00000008u, 0x00000009u, 0x00000003u, 0x0004002bu, 0x00000006u, 0x0000000au, 0x3f800000u,
+    0x0004002bu, 0x00000006u, 0x0000000bu, 0x40000000u, 0x0004002bu, 0x00000006u, 0x0000000cu, 0x40400000u,
+    0x0004002bu, 0x00000006u, 0x0000000du, 0x40800000u, 0x0007002cu, 0x00000007u, 0x0000000eu, 0x0000000au,
+    0x0000000bu, 0x0000000cu, 0x0000000du, 0x0004002bu, 0x00000006u, 0x0000000fu, 0x40a00000u, 0x0004002bu,
+    0x00000006u, 0x00000010u, 0x40c00000u, 0x0004002bu, 0x00000006u, 0x00000011u, 0x40e00000u, 0x0004002bu,
+    0x00000006u, 0x00000012u, 0x41000000u, 0x0007002cu, 0x00000007u, 0x00000013u, 0x0000000fu, 0x00000010u,
+    0x00000011u, 0x00000012u, 0x00050036u, 0x00000002u, 0x00000004u, 0x00000000u, 0x00000003u, 0x000200f8u,
+    0x00000005u, 0x0003003eu, 0x00000009u, 0x0000000eu, 0x000100dau, 0x000100dbu, 0x0003003eu, 0x00000009u,
+    0x00000013u, 0x000100dau, 0x000100dbu, 0x000100fdu, 0x00010038u,
+};
+static const uint32_t SPV_GS_STREAMS[148] = {
+    0x07230203u, 0x00010600u, 0x000d000au, 0x00000015u, 0x00000000u, 0x00020011u, 0x00000002u, 0x00020011u,
+    0x00000036u, 0x0006000bu, 0x00000001u, 0x4c534c47u, 0x6474732eu, 0x3035342eu, 0x00000000u, 0x0003000eu,
+    0x00000000u, 0x00000001u, 0x0007000fu, 0x00000003u, 0x00000004u, 0x6e69616du, 0x00000000u, 0x00000009u,
+    0x00000011u, 0x00030010u, 0x00000004u, 0x00000013u, 0x00040010u, 0x00000004u, 0x00000000u, 0x00000001u,
+    0x00030010u, 0x00000004u, 0x0000001bu, 0x00040010u, 0x00000004u, 0x0000001au, 0x00000003u, 0x00040047u,
+    0x00000009u, 0x0000001eu, 0x00000000u, 0x00040047u, 0x00000009u, 0x0000001du, 0x00000000u, 0x00040047u,
+    0x00000011u, 0x0000001eu, 0x00000001u, 0x00040047u, 0x00000011u, 0x0000001du, 0x00000001u, 0x00020013u,
+    0x00000002u, 0x00030021u, 0x00000003u, 0x00000002u, 0x00030016u, 0x00000006u, 0x00000020u, 0x00040017u,
+    0x00000007u, 0x00000006u, 0x00000004u, 0x00040020u, 0x00000008u, 0x00000003u, 0x00000007u, 0x0004003bu,
+    0x00000008u, 0x00000009u, 0x00000003u, 0x0004002bu, 0x00000006u, 0x0000000au, 0x3f800000u, 0x0004002bu,
+    0x00000006u, 0x0000000bu, 0x40000000u, 0x0004002bu, 0x00000006u, 0x0000000cu, 0x40400000u, 0x0004002bu,
+    0x00000006u, 0x0000000du, 0x40800000u, 0x0007002cu, 0x00000007u, 0x0000000eu, 0x0000000au, 0x0000000bu,
+    0x0000000cu, 0x0000000du, 0x00040015u, 0x0000000fu, 0x00000020u, 0x00000001u, 0x0004002bu, 0x0000000fu,
+    0x00000010u, 0x00000000u, 0x0004003bu, 0x00000008u, 0x00000011u, 0x00000003u, 0x0004002bu, 0x00000006u,
+    0x00000012u, 0x41100000u, 0x0007002cu, 0x00000007u, 0x00000013u, 0x00000012u, 0x00000012u, 0x00000012u,
+    0x00000012u, 0x0004002bu, 0x0000000fu, 0x00000014u, 0x00000001u, 0x00050036u, 0x00000002u, 0x00000004u,
+    0x00000000u, 0x00000003u, 0x000200f8u, 0x00000005u, 0x0003003eu, 0x00000009u, 0x0000000eu, 0x000200dcu,
+    0x00000010u, 0x000200ddu, 0x00000010u, 0x0003003eu, 0x00000011u, 0x00000013u, 0x000200dcu, 0x00000014u,
+    0x000200ddu, 0x00000014u, 0x000100fdu, 0x00010038u,
+};
+static void t_gs(int val) {
+    vka_tf_layout L = {.stride = {12, 16}, .n = {1, 1}, .loc = {{0}, {0}}, .comp = {{3}, {4}}};
+    size_t n = sizeof SPV_GS_BASIC / 4, on = 0; char err[256];
+    uint32_t *o = vka_spv_xfb(SPV_GS_BASIC, n, &L, 32, &on, err, sizeof err);
+    CHECK(o, "GS EmitVertex shader not rewritten: %s", err);
+    if (o) {
+        CHECK(count_op(o, on, 62) == count_op(SPV_GS_BASIC, n, 62) + 2 * 2, "two XFB outputs stored before each of the two EmitVertex calls");
+        CHECK(count_dec(o, on, 36, 0) == 1 && count_dec(o, on, 36, 1) == 1, "GS XfbBuffer 0 and 1");
+        if (val) CHECK(validate(o, on, "GS EmitVertex with capture"), "valid GS SPIR-V");
+        free(o);
+    }
+    size_t ns = sizeof SPV_GS_STREAMS / 4;
+    o = vka_spv_xfb(SPV_GS_STREAMS, ns, &L, 32, &on, err, sizeof err);
+    CHECK(o, "GS EmitStreamVertex shader not rewritten: %s", err);
+    if (o) {
+        CHECK(count_op(o, on, 62) == count_op(SPV_GS_STREAMS, ns, 62) + 2, "only stream 0 EmitStreamVertex gets XFB stores (stream 1 untouched)");
+        if (val) CHECK(validate(o, on, "GS EmitStreamVertex stream 0 with capture"), "valid GS stream SPIR-V");
+        free(o);
+    }
+    // Replace OpConstant %int 0 with OpConstantNull %int (3 words) + shift remainder: verify OpConstantNull stream 0 is recognized
+    uint32_t null_mod[147];
+    memcpy(null_mod, SPV_GS_STREAMS, 102 * 4);
+    null_mod[102] = (3u << 16) | 46u; null_mod[103] = 0x0fu; null_mod[104] = 0x10u;
+    memcpy(null_mod + 105, SPV_GS_STREAMS + 106, (ns - 106) * 4);
+    o = vka_spv_xfb(null_mod, 147, &L, 32, &on, err, sizeof err);
+    CHECK(o, "GS OpConstantNull stream 0 not rewritten: %s", err);
+    if (o) {
+        CHECK(count_op(o, on, 62) == count_op(null_mod, 147, 62) + 2, "OpConstantNull stream 0 gets XFB stores");
+        if (val) CHECK(validate(o, on, "GS OpConstantNull stream 0 with capture"), "valid GS ConstantNull SPIR-V");
+        free(o);
+    }
+    // Change stream-0 EmitStreamVertex operand to stream 1: module has no stream-0 emits and must be refused
+    uint32_t s1_only[148]; memcpy(s1_only, SPV_GS_STREAMS, sizeof SPV_GS_STREAMS);
+    s1_only[136] = 0x14u;
+    CHECK(!vka_spv_xfb(s1_only, ns, &L, 32, &on, err, sizeof err), "GS with only stream-1 EmitStreamVertex is refused");
+}
 // Real modules: each vertex module of the folder captures its lowest float vec4 output as xyz, and all its vec4 outputs interleaved
 static void t_dir(const char *dir, int val) {
     DIR *d = opendir(dir); if (!d) { printf("DM_VK_SPV_DIR %s: not a folder\n", dir); g_fail++; return; }
@@ -121,7 +197,7 @@ static void t_dir(const char *dir, int val) {
 int main(void) {
     int val = have_val();
     if (!val) printf("spirv-val not on the PATH: structure checks only\n");
-    t_layout(); t_rewrite(val);
+    t_layout(); t_rewrite(val); t_gs(val);
     const char *dir = getenv("DM_VK_SPV_DIR"); if (dir && *dir) t_dir(dir, val);
     if (g_fail) { printf("t_android_tf: %d FAILED\n", g_fail); return 1; }
     printf("t_android_tf: ok\n");

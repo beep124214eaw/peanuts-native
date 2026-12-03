@@ -812,6 +812,8 @@ void vka_oq_draw(void);          // vka_exec.c Occlusion queries: a draw about t
 void vka_oq_pass_end(void);      // the open pass ends, or a clear is recorded inside it: its query ends
 int vka_oq_will_begin(void);     // the next vka_oq_draw begins a query (DM_VK_OQ_SYSMEM, vka_oqsys.h)
 void vka_oq_sysmem_note(void);   // a pass was announced as a feedback loop for its query (counted with the occlusion query statistics)
+void vka_tfq_draw(void);         // transform feedback stream 0 primitive queries (NVN counters 0xd / 0xe)
+void vka_tfq_pass_end(void);     // end active transform feedback stream query at pass end
 
 // ---------- Present (vka_present.c) ----------
 int vka_origin_ll(void);
