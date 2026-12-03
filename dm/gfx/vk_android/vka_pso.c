@@ -268,6 +268,7 @@ static void pc_open_once(void) {
     else VLOG("pipeline cache %s: %zu bytes read (its stamp lists %zu shaders, %llu stale)", g_pc_path[0] ? g_pc_path : e && !strcmp(e, "0") ? "(none: DM_VK_PCACHE=0)" : vka_fp_guest() ? "(none: DM_VK_GUEST_FPCR=1)" : "(not kept: no DM_TEMP or HOME)", n,
               g_pck.n, (unsigned long long)g_pck.dead);
     free(data);
+    if (g_pc_path[0]) { char ip[1100]; snprintf(ip, sizeof ip, "%s.imap", g_pc_path); vka_fs_imap_load(ip); }
     pcl_open();   // PEANUTS
     pw_load();
     sw_load();   // PEANUTS: Smoother next start: the pipelines the runs before used (learning on)
@@ -322,6 +323,7 @@ static void save_now(void) {
     }
     int keys = pw_save();
     sw_save();   // PEANUTS: Smoother next start (learning on)
+    if (g_pc_path[0]) { char ip[1100], it[1200]; snprintf(ip, sizeof ip, "%s.imap", g_pc_path); snprintf(it, sizeof it, "%s.imap.tmp", g_pc_path); vka_fs_imap_save(ip, it); }
     pcl_save(atomic_exchange(&g_pcl_due, 0));   // PEANUTS: the learned programs; the shader parts' cache when due
     uint64_t dt = now_ns() - t; atomic_fetch_add(&g_save_ns_total, dt);
     if (d || keys > 0) VLOG("pipeline cache: %zu bytes written to %s (%llu pipelines made this run), prewarm list %d keys, %.0f ms (on the saver thread)", n, g_pc_path[0] ? g_pc_path : "(none)",
@@ -347,7 +349,7 @@ void vka_pso_save(int force) {
     uint64_t t = now_ns();
     if (force != 1) {
         uint64_t made = __atomic_load_n(&g_made, __ATOMIC_RELAXED);   // PEANUTS: below
-        if (made == g_saved_at && !atomic_load(&g_pcl_due) && !atomic_load(&g_sw_dirty)) return;   // PEANUTS: g_pcl_due (the shader parts' cache has something to save), g_sw_dirty (Smoother next start)
+        if (made == g_saved_at && !atomic_load(&g_pcl_due) && !atomic_load(&g_sw_dirty) && !vka_fs_imap_dirty()) return;   // PEANUTS: g_pcl_due (the shader parts' cache has something to save), g_sw_dirty (Smoother next start), fs_imap
         // PEANUTS: a large cache (over PC_BIG_MB at its last read or save) with fewer than PC_FEW new pipelines since the last save waits DM_VK_PCACHE_SAVE_BIG_S (150 s; 0
         // = no longer wait), or DM_VK_PCACHE_SAVE_S if longer. A save copies and writes the whole cache: Hogwarts Legacy's is 72 MB, and on a Galaxy S24 Ultra short of memory
         // each save of 2 or 3 new pipelines took 4.5 s and stopped the game for 2.8 s while the player walked through Hogsmeade (2026-11-24). A save of the shader parts' cache
@@ -1155,6 +1157,7 @@ static void pw_note(int kind, vka_shader *const sh[5], const void *kb, uint32_t 
     pwrec r; memset(&r, 0, sizeof r); r.kind = (uint8_t)kind; r.klen = klen;
     for (int i = 0; i < 5; i++) {   // an instanced variant: its base key and its binding, so the next run makes it ahead too (its pipeline was a frame-path hitch every run)
         if (!vka_shader_is_variant(sh[i])) { r.key[i] = sh[i] ? sh[i]->key : 0; continue; }
+        if (vka_fimap_is_variant(sh[i])) { r.key[i] = sh[i]->e->key; continue; }   // next start loads <pcache>.imap before prewarm, so record the base key
         if (!i && kind == VKA_PW_GFX && vka_tf_is_variant(sh[0])) { sw_tf_note(sh, kb, klen); return; }   // PEANUTS: a capture variant's pipeline: never in the list, Smoother next start keeps it (sw_tf_note)
         uint32_t lo = sh[i]->e->stage * DMSH_VK_STAGE_BINDINGS, b = sh[i]->inst_bind - 1;
         if (kind != VKA_PW_GFX || i > 1 || !sh[i]->inst_bind || b < lo || b - lo >= DMSH_VK_STAGE_BINDINGS) return;
@@ -1321,7 +1324,11 @@ static void sw_tf_note(vka_shader *const sh[5], const void *kb, uint32_t klen) {
     if (!sw_on() || klen > sizeof(vka_gkey) || !sh[0]->e) return;
     pn_swtf_ent e; memset(&e, 0, sizeof e);
     e.r.kind = VKA_PW_GFX; e.r.klen = klen; e.r.key[0] = sh[0]->e->key;
-    for (int i = 1; i < 5; i++) { if (vka_shader_is_variant(sh[i])) return; e.r.key[i] = sh[i] ? sh[i]->key : 0; }
+    for (int i = 1; i < 5; i++) {
+        if (vka_fimap_is_variant(sh[i])) { e.r.key[i] = sh[i]->e->key; continue; }
+        if (vka_shader_is_variant(sh[i])) return;
+        e.r.key[i] = sh[i] ? sh[i]->key : 0;
+    }
     memcpy(&e.k, kb, klen);
     if (!vka_tf_layout_of(sh[0], &e.L)) return;
     e.h = pn_swtf_hash(&e.r, &e.k);

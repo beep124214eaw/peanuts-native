@@ -68,3 +68,11 @@ uint32_t *vka_spv_precise_depth(const uint32_t *words, size_t count, size_t *out
 // the calls replaced); NULL with err empty when there is none, NULL with the reason in err when it cannot be rewritten
 uint32_t *vka_spv_quad_shfl(const uint32_t *w, size_t nw, size_t *out_nw, int *sites, char *err, size_t errn);
 // PEANUTS end
+
+// Fragment input arrays (vka_spvpatch.c): when a fragment module declares a vec4 float Input array at a Location, the translator drops per-location Flat / NoPerspective
+// qualifiers from the Maxwell SPH interpolation map. vka_spv_fs_in_arrays returns the bitmask of locations covered by such Input arrays (0 when none); vka_spv_fs_imap splits
+// each array overlapping (flat_mask | nopersp_mask) into individual vec4 Input variables with those decorations (omitting Centroid / Sample on Flat elements), routing
+// constant-indexed element accesses directly to the element variables and dynamic accesses (or whole-array loads) through a Private copy filled at entry. NULL with err empty
+// when no array overlaps the masks; NULL with err on failure
+uint32_t vka_spv_fs_in_arrays(const uint32_t *w, size_t nw);
+uint32_t *vka_spv_fs_imap(const uint32_t *w, size_t nw, uint32_t flat_mask, uint32_t nopersp_mask, size_t *out_nw, char *err, size_t errn);
