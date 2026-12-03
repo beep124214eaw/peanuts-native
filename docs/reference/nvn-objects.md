@@ -112,6 +112,16 @@ The game may also write into an NVN object directly, without an NVN call, throug
 - **Fix:** a texture of a sparse pool takes its content as on Metal (`tex_from_storage`): a sampled one (not linear, compressible or an image) is gathered through the page table (`nvn_sparse_copy`, unmapped pages as 0), uploaded, and uploaded again when a mapping in its range or a physical page behind it changes (`nvn_sparse_since`, checked when the page table's generation or the dirty clock moves; `vka_img.vtrack`); the others start cleared. Nothing reads the reserved range itself.
 - **Found on:** [Mario Kart World](../../dm/games/0400C3F00006E000/README.md), on the arm64 emulator, 2 s into its first frames.
 
+### Sparse 3D textures staged whole on every mapping change (Android)
+
+- **Symptom:** (Android) a stall of seconds when an area with large sparse 3D textures loads, and a staging peak of gigabytes, though few of their pages are mapped.
+- **Cause:** a sparse texture's content is gathered through the page table and uploaded again when a mapping in its range changes ([Sparse pool textures on the Vulkan replay read through the page table](#sparse-pool-textures-on-the-vulkan-replay-read-through-the-page-table)). A 3D level was gathered and deswizzled whole, through staging, each time any of its pages changed. A 1664x448x1344 BC1 or BC6H volume is 0.5 to 1 GiB.
+- **Fix:** `nvn_deswizzle_3d_bands` (`dm/gfx/tex/nvn_deswizzle.c`) describes a 3D level's block-linear storage as Z slabs and, within each slab, Y bands of contiguous bytes. `nvn_deswizzle_box` decodes a range of block rows and slices from a band's bytes. `vka_tex.c` `upload_sparse_3d_level` gathers and uploads only the bands with a mapped or changed page, in bounded runs, each a point where the upload batch may go to the queue. `zero_3d` clears the unmapped bands from the zero buffer without staging. A level the band split refuses is uploaded whole, as before.
+- **Measured (Metroid Prime 4: Beyond (010019A01E2F2000), Turnip Gen8 V39, HONOR PNM-AN10):** six 1664x448x1344 volumes, about 2.4 MiB of them mapped. Staging fell from 3.34 GiB to 4.9-9.8 MiB at the first upload and 1.4-5.5 MiB an update; the worst frame on entering the area fell from 4,478 ms to 384.1 ms.
+- **Open:** the replay's image is still dense, so device memory holds each volume whole.
+- **Check:** `t_tex` (bands and boxes decoded against the whole-level deswizzle, 3D sparse tiles), `t_tex_layout` (3D sparse shapes and tiles).
+- **Found on:** Metroid Prime 4: Beyond (010019A01E2F2000).
+
 ### Sparse pool buffers on the Vulkan replay
 <!-- PEANUTS: Android sparse buffer binding. -->
 
