@@ -1278,6 +1278,15 @@ The replay on Metal (`dm/gfx/nvn/nvn_mtl.m`) and the Vulkan and OpenGL layers. E
 - **Fix:** the copy now carries the stencil.
 - **Found on:** [The Legend of Zelda: Link's Awakening](../../dm/games/01006BB00C6F0000/README.md): the occlusion pass (`aa05724ffa62cb82`, a 480×270 R8 target cleared to 1.0) only writes where stencil bit 1 of the quarter-size depth-stencil copy is clear, so on the Mac the mask kept 1.0 everywhere.
 
+### Packed depth-stencil textures copied to a buffer (Android)
+
+- **Symptom:** (Android, Vulkan) `[RED] vk: texture → buffer copy of a packed depth-stencil texture (format 0x35) is not on Vulkan yet: NVN's buffer layout interleaves what Vulkan copies by aspect`, and the buffer keeps its old content. A game that reads depth back on the CPU gets stale values.
+- **Cause:** NVN copies a DEPTH24_STENCIL8 texture to a buffer as one word a texel, `(depth << 8) | stencil`. Vulkan copies one aspect at a time (`vkCmdCopyImageToBuffer` takes depth and stencil apart): depth as 4 bytes a texel and stencil as 1.
+- **Fix:** `vka_exec.c` `copy_t2b_d24s8` copies the two aspects into scratch buffers, and a compute shader (`vka_d24s8_spv.h`, Vulkan 1.1) writes NVN's words into the destination. The depth of a D32_SFLOAT image (on a device without a D24 format) is quantized to 24 bits. The region is checked against the level's size and the image's layers first. The compute descriptors the dispatch pushed are invalidated after it (`vka_dyn_invalidate`), so the game's next compute dispatch does not use them.
+- **Measured (Metroid Prime 4: Beyond (010019A01E2F2000), Turnip Gen8 V39, HONOR PNM-AN10):** the red line twice in a session of 2026-11-26. On 2026-12-04, `packed D24S8 texture -> buffer copy: serial 7145 120x100x1 at 579,310 (VkFormat 129 -> linear (D24<<8)|S8)` in three sessions, and no red line.
+- **Check:** the shader's words pass `spirv-val --target-env vulkan1.1`. There is no unit test: the copy needs a device.
+- **Found on:** Metroid Prime 4: Beyond (010019A01E2F2000).
+
 ### Periodic GPU profiles close at frame boundaries
 
 - **Symptom:** `DM_NVN_GPUPROF=every:1` prints no per-frame reports and fills its timestamp heap across frames.

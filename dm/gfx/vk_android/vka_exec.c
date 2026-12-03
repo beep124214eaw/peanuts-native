@@ -10,6 +10,7 @@
 #include "vka_present_rot.h"
 #include "vka_depthcopy_spv.h"
 #include "vka_mclear_spv.h"   // PEANUTS
+#include "vka_d24s8_spv.h"
 #include "vka_t2tpath.h"
 #include "vka_qsched.h"
 #include "vka_skipwarn.h"
@@ -1166,6 +1167,103 @@ static VkImageAspectFlags copy_aspect(const vka_img *im, const char *what) {
     VRED_ONCE("%s of a packed depth-stencil texture (format %#x) is not on Vulkan yet: NVN's buffer layout interleaves what Vulkan copies by aspect", what, im->d.format);
     return 0;
 }
+// Packed D24S8 (NVN format 0x35) texture -> buffer copy: Vulkan forbids copying DEPTH|STENCIL in one
+// vkCmdCopyImageToBuffer, so copy each aspect into scratch and interleave on the GPU into ((D24 << 8) | S8).
+static VkPipelineLayout g_d24_lay; static VkDescriptorSetLayout g_d24_dsl; static VkPipeline g_d24_pipe;
+static VkPipeline d24s8_pipeline(void) {
+    if (g_d24_pipe) return g_d24_pipe;
+    if (!V.push_desc) return VK_NULL_HANDLE;
+    VkDescriptorSetLayoutBinding b[3] = {
+        {0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL},
+        {1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL},
+        {2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL},
+    };
+    VkDescriptorSetLayoutCreateInfo dl = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR, .bindingCount = 3, .pBindings = b};
+    VkPushConstantRange pc = {VK_SHADER_STAGE_COMPUTE_BIT, 0, 2 * sizeof(uint32_t)};
+    VkShaderModuleCreateInfo mi = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = sizeof vka_d24s8_comp, .pCode = vka_d24s8_comp};
+    VkShaderModule mod = VK_NULL_HANDLE;
+    VkResult r = vk.vkCreateDescriptorSetLayout(V.dev, &dl, NULL, &g_d24_dsl);
+    if (!r) { VkPipelineLayoutCreateInfo li = {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 1, .pSetLayouts = &g_d24_dsl, .pushConstantRangeCount = 1, .pPushConstantRanges = &pc}; r = vk.vkCreatePipelineLayout(V.dev, &li, NULL, &g_d24_lay); }
+    if (!r) r = vk.vkCreateShaderModule(V.dev, &mi, NULL, &mod);
+    if (!r) {
+        VkComputePipelineCreateInfo ci = {VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, .stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = mod, .pName = "main"}, .layout = g_d24_lay};
+        r = vk.vkCreateComputePipelines(V.dev, VK_NULL_HANDLE, 1, &ci, NULL, &g_d24_pipe);
+    }
+    if (mod) vk.vkDestroyShaderModule(V.dev, mod, NULL);
+    if (r) {
+        if (g_d24_lay) { vk.vkDestroyPipelineLayout(V.dev, g_d24_lay, NULL); g_d24_lay = VK_NULL_HANDLE; }
+        if (g_d24_dsl) { vk.vkDestroyDescriptorSetLayout(V.dev, g_d24_dsl, NULL); g_d24_dsl = VK_NULL_HANDLE; }
+        VRED_ONCE("packed D24S8 texture -> buffer copy: compute pipeline failed (%d)", r);
+        g_d24_pipe = VK_NULL_HANDLE;
+    }
+    return g_d24_pipe;
+}
+static void copy_t2b_d24s8(const p_copy_b2t *c, vka_img *im) {
+    if (im->samples > 1) { VRED_ONCE("buffer copy of a multisampled packed depth-stencil texture"); return; }
+    unsigned lv = c->has_view && c->view.set_levels ? c->view.base_level : 0, l0 = c->has_view && c->view.set_layers ? c->view.min_layer : 0;
+    vka_tex_soft_copy(im, -1, g_cb);
+    if (!vka_img_lv(im, &lv) || c->r.width <= 0 || c->r.height <= 0 || c->r.xoffset < 0 || c->r.yoffset < 0 || c->r.zoffset < 0) return;
+    uint32_t lw, lh; level_size(im, lv, &lw, &lh);
+    uint32_t w = (uint32_t)c->r.width, h = (uint32_t)c->r.height;
+    int is3d = im->depth > 1 || c->tex->d.target == NVN_TEXTURE_TARGET_3D, nz = c->r.depth > 0 ? c->r.depth : 1;
+    uint32_t ld = im->depth >> lv ? im->depth >> lv : 1;
+    uint32_t ly = is3d ? 0 : l0 + (uint32_t)c->r.zoffset;
+    if ((uint64_t)(uint32_t)c->r.xoffset + w > lw || (uint64_t)(uint32_t)c->r.yoffset + h > lh ||
+        (is3d ? (uint64_t)(uint32_t)c->r.zoffset + (uint32_t)nz > ld : (uint64_t)ly + (uint32_t)nz > im->layers)) {
+        VRED_ONCE("packed D24S8 texture -> buffer copy region (%d,%d,%d %ux%ux%d, base layer %u) exceeds image level %u (%ux%ux%u, %u layers): skipped",
+                  c->r.xoffset, c->r.yoffset, c->r.zoffset, w, h, nz, l0, lv, lw, lh, ld, im->layers);
+        return;
+    }
+    size_t row = S.copy_stride > 0 ? (size_t)S.copy_stride : (size_t)w * 4;
+    size_t img = S.copy_img_stride > 0 ? (size_t)S.copy_img_stride : row * (size_t)h;
+    if (row % 4) { VRED_ONCE("packed D24S8 texture -> buffer copy row stride %zu is not 4-byte aligned", row); return; }
+    uint64_t span = (uint64_t)img * (uint64_t)(nz - 1) + (uint64_t)row * (uint64_t)(h - 1) + (uint64_t)w * 4;
+    uint64_t npix = (uint64_t)w * (uint64_t)h * (uint64_t)nz;
+    if (!npix || npix > (1ull << 26)) { VRED_ONCE("packed D24S8 texture -> buffer copy of %llu pixels: skipped", (unsigned long long)npix); return; }
+    VkBuffer b; VkDeviceSize o;
+    if (!vka_gpu_addr(c->src, span, &b, &o)) { static _Atomic int nr; if (atomic_fetch_add(&nr, 1) < 8) VRED("texture -> buffer copy destination at %#llx (%llu bytes) is not in placed guest RAM", (unsigned long long)c->src, (unsigned long long)span); return; }
+    VkPipeline pipe = d24s8_pipeline();
+    if (!pipe) { VRED_ONCE("packed D24S8 texture -> buffer copy: no compute packer (push_desc %d)", V.push_desc); return; }
+    VkDeviceSize al = V.sb_align > 16 ? V.sb_align : 16;
+    vka_span sd = {0}, ss = {0}, so = {0};
+    VkDeviceSize dbytes = npix * 4, sbytes = (npix + 3) & ~3ull;
+    if (!vka_scratch(dbytes, al, &sd) || !vka_scratch(sbytes, al, &ss) || !vka_scratch(dbytes, al, &so)) return;
+    uint32_t lc = is3d ? 1u : (uint32_t)nz;
+    VkOffset3D off3 = {c->r.xoffset, c->r.yoffset, is3d ? c->r.zoffset : 0};
+    VkExtent3D ext3 = {w, h, is3d ? (uint32_t)nz : 1};
+    VkBufferImageCopy rd = {sd.off, 0, 0, {VK_IMAGE_ASPECT_DEPTH_BIT, lv, ly, lc}, off3, ext3};
+    VkBufferImageCopy rs = {ss.off, 0, 0, {VK_IMAGE_ASPECT_STENCIL_BIT, lv, ly, lc}, off3, ext3};
+    vk.vkCmdCopyImageToBuffer(g_cb, im->img, VK_IMAGE_LAYOUT_GENERAL, sd.buf, 1, &rd);
+    vk.vkCmdCopyImageToBuffer(g_cb, im->img, VK_IMAGE_LAYOUT_GENERAL, ss.buf, 1, &rs);
+    vka_barrier_stages(g_cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT);
+    VkDescriptorBufferInfo bi[3] = {{sd.buf, sd.off, dbytes}, {ss.buf, ss.off, sbytes}, {so.buf, so.off, dbytes}};
+    VkWriteDescriptorSet wr[3] = {
+        {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 0, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &bi[0]},
+        {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 1, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &bi[1]},
+        {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 2, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &bi[2]},
+    };
+    uint32_t pc[2] = {(uint32_t)npix, im->f.vk == VK_FORMAT_D32_SFLOAT_S8_UINT ? 1u : 0u};
+    vk.vkCmdBindPipeline(g_cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
+    vk.vkCmdPushDescriptorSetKHR(g_cb, VK_PIPELINE_BIND_POINT_COMPUTE, g_d24_lay, 0, 3, wr);
+    vk.vkCmdPushConstants(g_cb, g_d24_lay, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc, pc);
+    vk.vkCmdDispatch(g_cb, (uint32_t)((npix + 63) / 64), 1, 1);
+    vka_dyn_invalidate();
+    vka_barrier_stages(g_cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+    vka_tex_gw_opaque(c->src, span);
+    size_t wb = (size_t)w * 4;
+    if (row == wb && img == wb * (size_t)h) {
+        VkBufferCopy bc = {so.off, o, dbytes}; vk.vkCmdCopyBuffer(g_cb, so.buf, b, 1, &bc);
+    } else {
+        for (int z = 0; z < nz; z++) for (uint32_t y = 0; y < h; y++) {
+            VkBufferCopy bc = {so.off + ((VkDeviceSize)z * h + y) * wb, o + (VkDeviceSize)z * img + (VkDeviceSize)y * row, wb};
+            vk.vkCmdCopyBuffer(g_cb, so.buf, b, 1, &bc);
+        }
+    }
+    static _Atomic int logged; if (!atomic_exchange(&logged, 1))
+        VLOG("packed D24S8 texture -> buffer copy: serial %llu %ux%ux%d at %d,%d (VkFormat %d -> linear (D24<<8)|S8)", (unsigned long long)im->serial, w, h, nz, c->r.xoffset, c->r.yoffset, im->f.vk);
+    g_stat_ops++;
+    vka_barrier(g_cb);
+}
 // Buffer ↔ texture: c->src is the buffer's guest address. Rows are SetCopyRowStride bytes apart (tightly packed without it), layers / slices SetCopyImageStride
 static void copy_bt(const p_copy_b2t *c, int to_tex) {
     if (!c->tex) return;
@@ -1174,6 +1272,7 @@ static void copy_bt(const p_copy_b2t *c, int to_tex) {
     if (to_tex) vka_tex_own(im, g_cb);
     // PEANUTS: DM_RES_SCALE: the buffer's texels are the texture's size, so a scaled image is made 1x first (and its shape stays 1x: vka_resscale.inc)
     if (im->rsc && !vka_tex_rs_down(im, g_cb, to_tex ? RS_WHY_B2T : RS_WHY_T2B)) { vka_rs_st.skip++; VRED_ONCE("res scale: a buffer copy with scaled texture serial %llu was left out (it could not be made 1x then)", (unsigned long long)im->serial); return; }
+    if (!to_tex && im->d.format == NVN_FORMAT_DEPTH24_STENCIL8 && (im->f.vk == VK_FORMAT_D24_UNORM_S8_UINT || im->f.vk == VK_FORMAT_D32_SFLOAT_S8_UINT)) { copy_t2b_d24s8(c, im); return; }
     VkImageAspectFlags asp = copy_aspect(im, to_tex ? "buffer → texture copy" : "texture → buffer copy"); if (!asp) return;
     if (im->samples > 1) { VRED_ONCE("buffer copy of a multisampled texture"); return; }
     const vka_fmt *f = &im->f;
