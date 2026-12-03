@@ -799,3 +799,11 @@ Games read this count as a position in their own command memory and size their h
 - **Cause:** `nvnSyncWait()` (`dm/gfx/nvn/hle_nvn.c`) returned `NVN_SYNC_WAIT_RESULT_TIMEOUT_EXPIRED` when called on a sync object that had never been fenced (`!o->fenced`), inconsistent with `nvnQueueWaitSync()` and real NVN semantics where an unfenced/initialized sync is already signaled.
 - **Fix:** return `NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED` when `!o->fenced` in `nvnSyncWait()`. Checked in `dm/gfx/tests/t_nvn.c`.
 - **Found on:** DOOM (2016) (1.4.1, profile pending).
+
+### `nvnTextureBuilderGetSwizzle` left its outputs unwritten
+
+- **Symptom:** `[RED] NVN unimplemented function called: nvnTextureBuilderGetSwizzle (x0=… x1=… x2=…)`, repeated as the game makes textures from a builder. The caller reads whatever its stack held as the four channels.
+- **Cause:** the entry point had no implementation. The stub logged and returned without writing the four outputs, so a caller that reads a builder's swizzle back and sets it again (`nvnTextureBuilderSetSwizzle`) passed uninitialized bytes.
+- **Fix:** `hle_nvn.c` returns the swizzle `nvnTextureBuilderSetSwizzle` stored in the builder, or the identity (R, G, B, A) when none was set, as `nvnTextureGetSwizzle` does for a texture. A null output pointer is skipped.
+- **Check:** `t_nvn` reads the swizzle back after `nvnTextureBuilderSetDefaults` (the identity) and after `nvnTextureBuilderSetSwizzle`.
+- **Found on:** Metroid Prime 4: Beyond (010019A01E2F2000): 46 such lines in four sessions of 2026-11-26, none in four sessions of 2026-12-04.

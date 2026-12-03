@@ -233,12 +233,18 @@ int main(void) {
         P(nvnTextureBuilderSetSize2D)(&tb, 4, 4);
         P(nvnTextureBuilderSetFormat)(&tb, NVN_FORMAT_R8);
         P(nvnTextureBuilderSetStorage)(&tb, &pool, 0);
+        // The builder reads its swizzle back: the identity before any SetSwizzle, then what was set (the outputs were left unwritten before)
+        NVNtextureSwizzle sw[4] = {7, 7, 7, 7};
+        P(nvnTextureBuilderGetSwizzle)(&tb, &sw[0], &sw[1], &sw[2], &sw[3]);
+        EXPECT("TextureBuilderGetSwizzle default identity", 2 | 3 << 4 | 4 << 8 | 5 << 12, sw[0] | sw[1] << 4 | sw[2] << 8 | sw[3] << 12);
         P(nvnTextureInitialize)(&original, &tb);
         P(nvnTextureBuilderSetSwizzle)(&tb, 2, 3, 4, 5);
         P(nvnTextureInitialize)(&replacement, &tb);
         EXPECT("TextureCompare implicit/explicit identity", 1, P(nvnTextureCompare)(&original, &replacement));
         P(nvnTextureFinalize)(&replacement);
         P(nvnTextureBuilderSetSwizzle)(&tb, 1, 1, 1, 2);
+        P(nvnTextureBuilderGetSwizzle)(&tb, &sw[0], &sw[1], &sw[2], &sw[3]);
+        EXPECT("TextureBuilderGetSwizzle after SetSwizzle", 1 | 1 << 4 | 1 << 8 | 2 << 12, sw[0] | sw[1] << 4 | sw[2] << 8 | sw[3] << 12);
         P(nvnTextureInitialize)(&replacement, &tb);
         EXPECT("TextureCompare A8 channel replacement", 0, P(nvnTextureCompare)(&original, &replacement));
         EXPECT("TextureCompare channel replacement symmetric", 0, P(nvnTextureCompare)(&replacement, &original));
