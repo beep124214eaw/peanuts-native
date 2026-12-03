@@ -3565,6 +3565,7 @@ static void bindless_init_once(void) {
 }
 VkDescriptorSet vka_bindless_set(void) { return g_set; }
 uint32_t vka_bindless_tex_slots(void) { return g_set ? g_ntex_slots : 0; }   // PEANUTS: the sampled table's length (vka_shader.c tabpool clamps the IDs a module loads to it)
+uint32_t vka_bindless_samp_slots(void) { return g_set ? g_nsamp_slots : 0; }   // the sampler table's length (vka_shader.c tabpool clamps sampler IDs to it)
 VkDescriptorSetLayout vka_bindless_layout(void) { return g_dsl; }
 // PEANUTS: the tables made before the first pipeline layout (vka_pso.c layout_slow). They were made at the first frame's textures (vka_tex_prepare), so a layout made
 // before the game's first frame (the startup prewarm, the preparing step) had set 0 alone: another layout than the same shaders' at a draw of a later run, and the
