@@ -46,8 +46,9 @@ int main(void) {
     d = draw(65, 64, 1); CHECK(vkps_why(&d) == VKPS_WRITES, "writes memory, just over the small size");
     d = layered(256, 256, 6); d.writes = 1; CHECK(vkps_why(&d) == VKPS_WRITES, "writes memory, a large cube");   // PEANUTS
     d = draw(16, 16, 1); CHECK(vkps_why(&d) == VKPS_SMALL, "both apply: the small target is the reason");
-    CHECK(VKPS_SMALL != 0 && VKPS_WRITES != 0 && VKPS_SMALL != VKPS_WRITES, "the reasons are apart and not 0");
-    CHECK(strcmp(vkps_name(VKPS_SMALL), vkps_name(VKPS_WRITES)) && strcmp(vkps_name(0), vkps_name(VKPS_SMALL)) && strcmp(vkps_name(0), vkps_name(VKPS_WRITES)), "the reasons' names differ");
+    CHECK(VKPS_SMALL != 0 && VKPS_WRITES != 0 && VKPS_STALE != 0 && VKPS_SMALL != VKPS_WRITES && VKPS_SMALL != VKPS_STALE && VKPS_WRITES != VKPS_STALE, "the reasons are apart and not 0");
+    CHECK(strcmp(vkps_name(VKPS_SMALL), vkps_name(VKPS_WRITES)) && strcmp(vkps_name(VKPS_SMALL), vkps_name(VKPS_STALE)) && strcmp(vkps_name(VKPS_WRITES), vkps_name(VKPS_STALE)) &&
+          strcmp(vkps_name(0), vkps_name(VKPS_SMALL)) && strcmp(vkps_name(0), vkps_name(VKPS_WRITES)) && strcmp(vkps_name(0), vkps_name(VKPS_STALE)), "the reasons' names differ");
     printf(fails ? "t_android_psosync: %d FAILED\n" : "t_android_psosync: ok\n", fails);
     return fails != 0;
 }

@@ -24,6 +24,7 @@
 #include <stdint.h>
 
 enum { VKPS_SMALL = 1, VKPS_WRITES = 2,   // the reason vkps_why returns
+       VKPS_STALE = 3,                    // a draw that writes a target, made now within a frame budget (vka_pso.c stale_ok)
        VKPS_SMALL_PX = 64,                // a small target's side at most
        VKPS_LAYERED_PX = 128 };           // a small layered target's side at most (more than one layer; PEANUTS)
 
@@ -38,5 +39,5 @@ static inline int vkps_why(const vkps_draw *d) {
     if (d->writes) return VKPS_WRITES;
     return 0;
 }
-static inline const char *vkps_name(int why) { return why == VKPS_SMALL ? "a small target" : why == VKPS_WRITES ? "it writes memory" : "none"; }
+static inline const char *vkps_name(int why) { return why == VKPS_SMALL ? "a small target" : why == VKPS_WRITES ? "it writes memory" : why == VKPS_STALE ? "it writes a target" : "none"; }
 #endif

@@ -3241,7 +3241,14 @@ static void draw_body(vka_dstate *d, const p_set_rt *rt, int has_rt, const p_sci
         float rf = R.rsf > 0.f ? R.rsf : 1.f;   // (the target in the game's own pixels: DM_RES_SCALE)
         vkps_draw q = {.writes = d->rast_discard || draw_writes(sh, d), .w = (uint32_t)(R.full_w / rf + 0.5f), .h = (uint32_t)(R.full_h / rf + 0.5f), .layers = R.layers};
         int why = vkps_why(&q);
-        if (why) { p = vka_gfx_pipeline_now(sh, why, ind != 0 || mdi != 0 ? -1 : (long long)(dw ? dw->count : di->count), q.w, q.h); warm = 0; }   // (none now: refused)
+        // Or a draw that writes a colour attachment or depth: skipped, it leaves the target's last pixels inside its outline in a pass that loads its targets,
+        // so it is made now while the frame budget lasts (vka_pso.c stale_ok), else skipped as before
+        if (!why && warm) {
+            int wr = R.df != VK_FORMAT_UNDEFINED && d->ds.dt && d->ds.dw;
+            for (uint32_t i = 0; i < k.ncolor && !wr; i++) wr = k.att[i].mask != 0;
+            if (wr) why = VKPS_STALE;
+        }
+        if (why) { p = vka_gfx_pipeline_now(sh, why, ind != 0 || mdi != 0 ? -1 : (long long)(dw ? dw->count : di->count), q.w, q.h); warm = !p && vka_pso_last_pending(); }   // (none now: refused, or still pending if VKPS_STALE exceeded its budget)
     }
     // PEANUTS end
     if (!p) { g_skipped++; if (warm) g_skip_warm++; else g_skip_dev[VKS_PIPELINE]++; return; }   // the driver refused it (logged when it was made); PEANUTS: or a background thread makes it
