@@ -8,7 +8,7 @@ Bring-up profile (not in any release list). Reaches 3D gameplay (Volt Forge and 
 
 Known stability and memory blockers remain open (see [Open](#open)):
 
-- Recurring intermittent guest `SIGSEGV` at `main+0x115a2c` / `main+0x115a34` on `Graphics Thread` (3 of 4 playable sessions on 2026-12-03).
+- Recurring intermittent guest `SIGSEGV` at `main+0x115a2c` / `main+0x115a34` on `Graphics Thread` (3 of 4 playable sessions on 2026-12-03 before adding [`patches.py`](patches.py); the in-place `free_pool_count <= 0` guard is verified offline on both `v0` and `v131072` and awaits on-device soak verification).
 - Severe dense 3D sparse texture memory pressure on drivers without `sparseResidencyImage3D` (3.52-7.03 GiB `VkImage` allocations causing LMK kills and an input-dispatch ANR in large zones).
 - Missing `dual_want.tsv` (`SRC1` dual-source blend `[RED]` hit in all 4 playable sessions).
 - `shader_map.tsv` (33.28 MB / 259,989 rows) is omitted from this profile branch because it exceeds the 10 MB / 200,000-row PR file cap (see [Files and shaders](#files-and-shaders)).
@@ -42,12 +42,13 @@ Known stability and memory blockers remain open (see [Open](#open)):
 | `modules main subsdk0 sdk` | `game.tsv` | every module `main` imports from (`subsdk0` is `NintendoSDK_movie`) |
 | `romfs_marker Preload/DuplicateData.pak`, `zip_store .arc:.pak:.patch` | `game.tsv` | largest shared RomFS archive (present in both 1.0.0 and 1.1.0) and compressed RFRM containers |
 | `shader_groups` (`/MaterialArchive.arc`, `/Preload/`, `/Patch/`, `/UI/`, `/Worlds/`) | `game.tsv` | splits the shader package across the base material archive, preload, patch, UI, and world packs |
+| GPU frame-timer pool underflow guard (`v0` `main+0x112018`, `v131072` `main+0x1159f8`) | [`patches.py`](patches.py) | adds an in-place `cmp w8, #0; b.le epilogue` check (shifting 4 pop instructions into 2 trailing alignment NOPs) before popping `free_pool[count - 1]` so host stalls that delay fence recycling skip a GPU timer sample instead of underflowing `[x19+0x48]` into a `SIGSEGV` at `main+0x115a2c` / `main+0x115a34` |
 
-No `patches.py`, no `sdk_patches.py` edits, no `aspect_plan` rows, and no rendering keys: `dm/tools/patch_nso.py --target android` rewrites `main`, `subsdk0`, and `sdk` cleanly for both `v0` and `v131072` with zero `[RED]` lines, and `sdk_patches.py`'s SDK-wide `MATCH_CUTS` automatically matches `AddressRegionManager` (implementation 5 of 9 at `sdk+0x1423fc` / `sdk+0x142468`) on both SDK builds (unused at runtime while `sys_resource 0x0`).
+No `sdk_patches.py` edits, no `aspect_plan` rows, and no rendering keys: `dm/tools/patch_nso.py --target android` rewrites `main`, `subsdk0`, and `sdk` cleanly for both `v0` and `v131072` with zero `[RED]` lines (applying the single `patches.py` cut on `main`), and `sdk_patches.py`'s SDK-wide `MATCH_CUTS` automatically matches `AddressRegionManager` (implementation 5 of 9 at `sdk+0x1423fc` / `sdk+0x142468`) on both SDK builds (unused at runtime while `sys_resource 0x0`).
 
 ## Frame rate
 
-The game defaults to its own 60 fps pacing in this base profile commit (dynamic 30/40/45/60/90/120 fps control rows will be added in a separate commit). Measured 60 fps sessions above used the game's own 60 fps pacing (`DM_FPS_TARGET=60`).
+The game uses its own 60 fps pacing (`DM_FPS_TARGET=60`). Measured 60 fps sessions above used the game's native 60 fps pacing.
 
 ## Files and shaders
 
@@ -61,7 +62,7 @@ The game defaults to its own 60 fps pacing in this base profile commit (dynamic 
 
 From `scripts/build_ipa_from_nsp.py --survey-only` on 1.1.0 (`v131072`):
 
-- `main`: 5,127,046 instructions decoded (2 undecodable words), 8,682 `x18` uses; rewritten with `--target android` (12 spin gates, 0 cuts, 0 `[RED]`).
+- `main`: 5,127,046 instructions decoded (2 undecodable words), 8,682 `x18` uses; rewritten with `--target android` (12 spin gates, 1 `patches.py` cut, 0 `[RED]`).
 - `subsdk0`: 877,273 instructions decoded (3 undecodable words), 9,787 `x18` uses; rewritten cleanly (10 spin gates, 0 cuts, 0 `[RED]`).
 - `sdk`: 1,653,166 instructions decoded (2 undecodable words), 14,860 `x18` uses, 123 `mrs tpidrro_el0`, 58 `svc`, 40 `mrs cntpct_el0`, 3 `msr tpidr_el0`, 2 `mrs tpidr_el0`; rewritten cleanly (2 `MATCH_CUTS` cuts, 5 obs, 3 spin gates, 0 `[RED]`).
 
@@ -71,11 +72,11 @@ From `scripts/build_ipa_from_nsp.py --survey-only` on 1.1.0 (`v131072`):
 - **Rendering features**: Default `gl` depth mode (0 `nvnDeviceSetDepthMode` sites), dynamic `nvnDeviceSetWindowOriginMode`, `nvnWindowGetPresentInterval` / `SetPresentInterval`, 0 `nvnProgramSetSampleShading` sites, geometry shader transform feedback (`nvnCommandBufferBeginTransformFeedback` at `main+0x3cb73c` + `0xe`/`0xd` counters), `nvnCommandBufferDrawArraysIndirect`, `nvnCommandBufferSetShaderScratchMemory`, `nvnCommandBufferReportCounter` (0 `SetRenderEnableConditional` sites, so `render_cond` stays `off`), and `nvnBlendStateSetBlendFunc` (dual-source blend used in play).
 - **Display & Switch 2 checks**: Queries display size dynamically via `nn::oe::GetDefaultDisplayResolution`; calls `nn::pl::IsRunningOnOunce()` (answered `0` for Switch 1 SDKs); update 1.1.0 imports `nn::ec::ShowShopApplicationInformationForUpgrade` (no-op hook in `hle_sdk16.c`).
 - **Audio, movies, input**: Retro Studios' own audio engine over `nn::audio` (175 imports); movies via `NintendoSDK_movie` in `subsdk0` (`1920x1080` H.264); full Npad, SixAxis gyro, TouchScreen, HD Rumble, and amiibo (`nn::nfp`); 0 `.nro` files in RomFS.
-- **Host fixes exercised during Android bring-up** (separate host PRs, not part of this profile branch): `nvnTextureBuilderGetSwizzle`, sparse 3D banded uploads, non-power-of-two table-pool UBO strides, occlusion query ring flush, `D24S8` `CopyTextureToBuffer`, geometry shader transform feedback, live sampled view-format upgrades, pool slot adoption, depth/stencil read-after-write pass split, early-tests twin fallback, and pixel input array interpolation qualifier preservation.
+- **Host fixes exercised during Android bring-up** (separate host PRs, not part of this profile branch): `nvnTextureBuilderGetSwizzle`, sparse 3D banded uploads, non-power-of-two table-pool UBO strides, occlusion query ring flush, `D24S8` `CopyTextureToBuffer`, geometry shader transform feedback, live sampled view-format upgrades, pool slot adoption, depth/stencil read-after-write pass split, early-tests twin fallback, pixel input array interpolation qualifier preservation, vertex input array binding/splitting, and budgeted target-writing async pipeline compilation.
 
 ## Open
 
-- **Intermittent guest `SIGSEGV` at `main+0x115a2c` / `main+0x115a34` (3 of 4 playable sessions on 2026-12-03)**: On `Graphics Thread`, `main+0x115e70` creates a fixed 3-slot NVN GPU frame-timer pool and `main+0x115980` pops `free_pool[--free_pool_count]` at `main+0x1159f4` without a bounds check. Because frame start (`main+0x1a75c4`) polls `nvnSyncWait(cmd_fence, 0)` before waiting on `frame_sync` (`main+0x1a76cc`) and never re-polls afterward, `vk-replay` stalls (3D sparse creates or swapchain recreation) can leave all 3 slots unrecycled, underflowing `free_pool_count == 0` and overwriting `[x19+0x48]` with `&g_empty_refctrl`. Needs a game patch (`patches.py`) or host sync/stall fix.
+- **On-device verification of GPU frame-timer underflow guard (`main+0x115a2c` / `main+0x115a34`)**: Before [`patches.py`](patches.py), 3 of 4 playable sessions on 2026-12-03 ended with guest `SIGSEGV` at `main+0x115a2c` / `main+0x115a34` on `Graphics Thread` because `main+0x115980` popped `free_pool[--free_pool_count]` at `main+0x1159f8` without a bounds check after `vk-replay` stalls left all 3 slots unrecycled (frame start at `main+0x1a75c4` polls `nvnSyncWait(cmd_fence, 0)` before waiting on `frame_sync` and never re-polls afterward). `patches.py` guards `free_pool_count <= 0` in place for both `v0` (`main+0x112018`) and `v131072` (`main+0x1159f8`) and is verified offline via disassembly and NSO rewrite; multi-session on-device soak verification is pending.
 - **Dense 3D sparse memory pressure on drivers without `sparseResidencyImage3D`**: On Turnip (`sparseResidencyImage3D=0`), each 6-volume `1664x448x1344` sparse 3D GI zone allocates 3.52 GiB of dense `VkImage` RAM for ~2.4 MiB of mapped Switch pages (~1,500x amplification). Two overlapping sets during a zone transition reached 6,485 MiB images / 7,093 MiB Vk memory (6.5 GB RSS + 2.3 GB swap), triggering Android LMK kills and a 5.73 s input-dispatch ANR.
 - **Missing `dual_want.tsv`**: All four playable sessions logged `[RED] vk: a SRC1 blend factor with no dual-source module (MOD_DUAL; the profile's dual_want.tsv)` despite `dualSrcBlend=1`. Needs `DM_NVN_DUAL_WANT` capture.
 - **Omitted `shader_map.tsv` (33.28 MB / 259,989 rows)**: Awaiting maintainer decision (pre-PR issue) on `shader_seen.tsv` vs. full map / Build Kits delivery; full vs. targeted split timing comparison is also pending `shader_map.tsv` placement.
