@@ -25,6 +25,15 @@ static int put(vec_t *v, uint32_t x) {
 }
 static int put_n(vec_t *v, const uint32_t *x, size_t n) { for (size_t i = 0; i < n; i++) if (!put(v, x[i])) return 0; return 1; }
 
+// Inputs miss that are elements of an input array: the arrays made individual inputs first (vka_spv_vin_split), then retyped
+static uint32_t *vin_retype_split(const uint32_t *w, size_t nw, uint32_t umask, uint32_t smask, uint32_t miss, size_t *out_nw, char *err, size_t errn) {
+    size_t sn = 0; char e2[160] = "";
+    uint32_t *s = vka_spv_vin_split(w, nw, miss, &sn, e2, sizeof e2);
+    if (!s) { snprintf(err, errn, "inputs %#x are not vec4 float Input variables (%s)", miss, e2); return NULL; }
+    uint32_t *r = vka_spv_vin_retype(s, sn, umask, smask, out_nw, err, errn);
+    free(s); return r;
+}
+
 uint32_t *vka_spv_vin_retype(const uint32_t *w, size_t nw, uint32_t umask, uint32_t smask, size_t *out_nw, char *err, size_t errn) {
 #define FAIL(...) do { snprintf(err, errn, __VA_ARGS__); goto fail; } while (0)
     uint32_t *cls = NULL; vec_t o = {0};   // cls[id]: 0 untouched, 1 a retyped input or a chain into one, as uint, 2 as int (bit 4: the id is a pointer to a vec4)
@@ -54,6 +63,7 @@ uint32_t *vka_spv_vin_retype(const uint32_t *w, size_t nw, uint32_t umask, uint3
         else if (op == OpFunction && first_fn == nw) first_fn = i;
         i += len;
     }
+    if (t_f32 && t_v4f && !p_in_v4f) { free(loc); free(cls); return vin_retype_split(w, nw, umask, smask, umask | smask, out_nw, err, errn); }
     if (!t_f32 || !t_v4f || !p_in_v4f) { free(loc); FAIL("no vec4 float input type"); }
     // New ids for the types the module lacks
     uint32_t nb = bound;
@@ -77,7 +87,7 @@ uint32_t *vka_spv_vin_retype(const uint32_t *w, size_t nw, uint32_t umask, uint3
         i += len;
     }
     free(loc);
-    if ((uint32_t)found != (umask | smask)) FAIL("inputs %#x are not vec4 float Input variables", (umask | smask) & ~(uint32_t)found);
+    if ((uint32_t)found != (umask | smask)) { free(cls); return vin_retype_split(w, nw, umask, smask, (umask | smask) & ~(uint32_t)found, out_nw, err, errn); }
     // Pass 2: copy, retyping. The globals up to the first function, minus the moved variables; then the new types and the variables; then the functions
     if (!put_n(&o, w, 5)) FAIL("out of memory");
     for (size_t i = 5; i < nw;) {
@@ -2059,14 +2069,17 @@ done:
 #undef QX_OP
 // PEANUTS end
 
-// Fragment input arrays (vka_spv_fs_in_arrays, vka_spv_fs_imap): when a fragment shader dynamically indexes an input attribute, the translator collapses its inputs into one
-// Input vec4[N] array at Location 0, dropping per-location Flat / NoPerspective decorations from the Maxwell SPH interpolation map. Splitting the array restores exact
-// per-location interpolation; constant-indexed component chains read the element Input variable directly, and dynamic or whole-array reads go through a Private copy filled at entry.
+// Vertex and fragment input arrays (vka_spv_vin_locations, vka_spv_vin_split, vka_spv_fs_in_arrays, vka_spv_fs_imap):
+// The translator can declare a vertex or fragment shader's inputs as one Input array of vec4 at a Location. For vertex shaders, library reflection (vk_android_spv.py
+// Module.io) records only the array's first location in vin_mask, so vka_spv_vin_locations recovers every occupied location and vka_spv_vin_split splits vec4 arrays
+// into per-location vec4 Input variables copied into a Private array at entry so vka_spv_vin_retype can retype integer-fed elements individually. For fragment shaders,
+// collapsing inputs into one vec4[N] array drops per-location Flat / NoPerspective decorations from the Maxwell SPH interpolation map; vka_spv_fs_imap splits overlapping
+// arrays and restores exact per-location interpolation.
 enum { FI_Name = 5, FI_MemberName = 6, FI_Line = 8, FI_ExtInst = 12, FI_EntryPoint = 15, FI_TypeInt = 21, FI_TypeFloat = 22, FI_TypeVector = 23, FI_TypeArray = 28,
        FI_TypePointer = 32, FI_Constant = 43, FI_Function = 54, FI_Variable = 59, FI_Load = 61, FI_Store = 62, FI_AccessChain = 65, FI_InBoundsAccessChain = 66,
        FI_Decorate = 71, FI_CompositeConstruct = 80, FI_Label = 248, FI_NoLine = 317, FI_DecorateId = 332, FI_DecorateString = 5632,
        FI_DecBuiltIn = 11, FI_DecNoPerspective = 13, FI_DecFlat = 14, FI_DecCentroid = 16, FI_DecSample = 17, FI_DecLocation = 30,
-       FI_Input = 1, FI_Private = 6, FI_ExecFragment = 4 };
+       FI_Input = 1, FI_Private = 6, FI_ExecVertex = 0, FI_ExecFragment = 4 };
 typedef struct { uint32_t op, a, b, loc; uint8_t has_loc, builtin, interp; } fi_id;
 static fi_id *fi_ids(const uint32_t *w, size_t nw, size_t *first_fn, char *err, size_t errn) {
     if (nw < 5 || w[0] != 0x07230203) { snprintf(err, errn, "not SPIR-V"); return NULL; }
@@ -2094,6 +2107,14 @@ static fi_id *fi_ids(const uint32_t *w, size_t nw, size_t *first_fn, char *err, 
     }
     return t;
 }
+// A 32-bit scalar or vector of 1-4 components: 1 and its type (0 float, 1 int, 2 uint: DMSH_VK_TYPE_*); else 0
+static int fi_vec(const fi_id *t, uint32_t bound, uint32_t id, int *ty) {
+    if (id >= bound) return 0;
+    if (t[id].op == FI_TypeVector) { if (t[id].b < 1 || t[id].b > 4) return 0; id = t[id].a; if (id >= bound) return 0; }
+    if (t[id].op == FI_TypeFloat && t[id].a == 32) { *ty = 0; return 1; }
+    if (t[id].op == FI_TypeInt && t[id].a == 32) { *ty = t[id].b ? 1 : 2; return 1; }
+    return 0;
+}
 static int fi_is_v4f(const fi_id *t, uint32_t bound, uint32_t id) {
     if (id >= bound || t[id].op != FI_TypeVector || t[id].b != 4 || t[id].a >= bound) return 0;
     return t[t[id].a].op == FI_TypeFloat && t[t[id].a].a == 32;
@@ -2120,6 +2141,155 @@ static int fi_const_index(const fi_id *t, uint32_t bound, uint32_t id, uint32_t 
     if (ty->op != FI_TypeInt || ty->a != 32 || t[id].b >= limit) return 0;
     *out = t[id].b;
     return 1;
+}
+uint32_t vka_spv_vin_locations(const uint32_t *w, size_t nw, uint64_t *types) {
+    *types = 0;
+    size_t first_fn; char err[64]; fi_id *t = fi_ids(w, nw, &first_fn, err, sizeof err);
+    if (!t) return 0;
+    uint32_t bound = w[3], mask = 0;
+    for (size_t i = 5; i < first_fn;) {
+        uint32_t op = w[i] & 0xffff, len = w[i] >> 16;
+        if (op == FI_EntryPoint && len >= 4 && w[i + 1] == FI_ExecVertex) {
+            for (size_t k = fi_iface(w, i, len); k < i + len; k++) {
+                uint32_t v = w[k];
+                if (v >= bound || t[v].op != FI_Variable || t[v].b != FI_Input || !t[v].has_loc || t[v].builtin || t[v].loc >= 32) continue;
+                uint32_t p = t[v].a; if (p >= bound || t[p].op != FI_TypePointer) continue;
+                uint32_t pointee = t[p].b, span = 1; int ty = 0;
+                if (!fi_vec(t, bound, pointee, &ty)) {   // an array of such: one location an element; any other shape keeps its first location (the library's)
+                    uint32_t n = fi_len(t, bound, pointee);
+                    if (n && fi_vec(t, bound, t[pointee].a, &ty)) span = n; else ty = 0;
+                }
+                for (uint32_t l = t[v].loc; l < t[v].loc + span && l < 32; l++) { mask |= 1u << l; *types = (*types & ~(3ull << 2 * l)) | (uint64_t)ty << 2 * l; }
+            }
+            break;
+        }
+        i += len;
+    }
+    free(t);
+    return mask;
+}
+uint32_t *vka_spv_vin_split(const uint32_t *w, size_t nw, uint32_t locs, size_t *out_nw, char *err, size_t errn) {
+#define FAIL(...) do { snprintf(err, errn, __VA_ARGS__); goto fail; } while (0)
+    err[0] = 0;
+    size_t first_fn; vec_t o = {0};
+    typedef struct { uint32_t el, p, priv, mkpriv; } va_new;   // el: an array's first element variable (1 while only chosen), p: its Private copy; priv: a type's Private pointer
+    va_new *nv = NULL;
+    fi_id *t = fi_ids(w, nw, &first_fn, err, errn);
+    if (!t) return NULL;
+    uint32_t bound = w[3], nb = bound, t_v4f = 0, p_in_v4f = 0, mk_p = 0, entry = 0, v14 = w[1] >= 0x00010400;
+    for (uint32_t id = 1; id < bound; id++) if (fi_is_v4f(t, bound, id)) { t_v4f = id; break; }
+    for (uint32_t id = 1; id < bound && t_v4f; id++) if (t[id].op == FI_TypePointer && t[id].a == FI_Input && t[id].b == t_v4f) p_in_v4f = id;
+    for (size_t i = 5; i < first_fn && !entry; i += w[i] >> 16) if ((w[i] & 0xffff) == FI_EntryPoint && (w[i] >> 16) >= 4 && w[i + 1] == FI_ExecVertex) entry = w[i + 2];
+    if (!t_v4f) FAIL("no vec4 float type");
+    if (!entry) FAIL("no vertex entry point");
+    if (!(nv = calloc(bound, sizeof *nv))) FAIL("out of memory");
+    for (uint32_t id = 1; id < bound; id++) if (t[id].op == FI_TypePointer && t[id].a == FI_Private && t[id].b < bound) nv[t[id].b].priv = id;
+    // The arrays: Input variables at a Location, of vec4 float elements, of a constant length, covering a location asked for
+    uint32_t cand = 0;
+    for (uint32_t id = 1; id < bound; id++) {
+        uint32_t n = fi_elems(t, bound, id, t_v4f);
+        if (!n) continue;
+        uint32_t span = (n == 32 ? ~0u : (1u << n) - 1) << t[id].loc;
+        if (locs & span) { nv[id].el = 1; cand |= span; }
+    }
+    if (!(locs & cand)) FAIL("locations %#x are in no vec4 input array", locs);
+    // Each use of an array must be an access chain into it (any indexes) or a load of all of it: both then read its Private copy
+    for (size_t i = first_fn; i < nw;) {
+        uint32_t op = w[i] & 0xffff, len = w[i] >> 16;
+        if (!len || len > nw - i) FAIL("bad instruction at word %zu", i);
+        for (uint32_t k = 1; k < len; k++) {
+            uint32_t x = w[i + k];
+            if (x >= bound || !nv[x].el || (op == FI_ExtInst && k == 4)) continue;
+            int chain = (op == FI_AccessChain || op == FI_InBoundsAccessChain) && k == 3 && len >= 5 && w[i + 1] < bound && t[w[i + 1]].op == FI_TypePointer
+                        && t[w[i + 1]].a == FI_Input && t[w[i + 1]].b < bound;
+            if (chain) { uint32_t pt = t[w[i + 1]].b; if (!nv[pt].priv) nv[pt].priv = nv[pt].mkpriv = 1; }
+            else if (!(op == FI_Load && k == 3 && len >= 4)) FAIL("opcode %u uses the input array at location %u", op, t[x].loc);
+        }
+        i += len;
+    }
+    // New ids: a pointer to an Input vec4 float when the module has none; each array's element variables and Private copy; Private pointers to the types chains reach
+    if (!p_in_v4f) p_in_v4f = mk_p = nb++;
+    for (uint32_t id = 1; id < bound; id++) if (nv[id].el) {
+        uint32_t arr = t[t[id].a].b; nv[id].el = nb; nb += fi_elems(t, bound, id, t_v4f); nv[id].p = nb++;
+        if (!nv[arr].priv) nv[arr].priv = nv[arr].mkpriv = 1;
+    }
+    for (uint32_t id = 1; id < bound; id++) if (nv[id].mkpriv) nv[id].priv = nb++;
+    // Copy: the element variables in each array's place in the entry point's interface (and its copy, SPIR-V 1.4 on), in its decorations (Location the array's plus
+    // the element) and as its variable, beside its Private copy; each chain into it or load of it from the copy; the copy filled from the elements at the start of the
+    // entry point's function. A Private pointer the module lacks right after an Input pointer to the same type (that type declared before it)
+    if (!put_n(&o, w, 5)) FAIL("out of memory");
+    int fill = 0;   // 1: in the entry point's function, 2: after its first label, 3: filled
+    for (size_t i = 5; i < nw;) {
+        uint32_t op = w[i] & 0xffff, len = w[i] >> 16; const uint32_t *in = w + i; size_t at = o.n;
+        if (i == first_fn) {   // the element variables and the copies, where every type is declared (as vka_spv_vin_retype's moved variables)
+            if (mk_p) { uint32_t x[4] = {4u << 16 | FI_TypePointer, mk_p, FI_Input, t_v4f}; if (!put_n(&o, x, 4)) FAIL("out of memory"); }
+            for (uint32_t v = 1; v < bound; v++) if (nv[v].p) {
+                uint32_t arr = t[t[v].a].b, m = fi_elems(t, bound, v, t_v4f);
+                for (uint32_t e = 0; e < m; e++) { uint32_t x[4] = {4u << 16 | FI_Variable, p_in_v4f, nv[v].el + e, FI_Input}; if (!put_n(&o, x, 4)) FAIL("out of memory"); }
+                uint32_t x[4] = {4u << 16 | FI_Variable, nv[arr].priv, nv[v].p, FI_Private}; if (!put_n(&o, x, 4)) FAIL("out of memory");
+            }
+            at = o.n;
+        }
+        if (fill == 2 && op != FI_Variable && op != FI_Line && op != FI_NoLine) {
+            for (uint32_t id = 1; id < bound; id++) if (nv[id].p) {
+                uint32_t n = fi_elems(t, bound, id, t_v4f), arr = t[t[id].a].b, cc = nb + n;
+                for (uint32_t e = 0; e < n; e++) { uint32_t x[4] = {4u << 16 | FI_Load, t_v4f, nb + e, nv[id].el + e}; if (!put_n(&o, x, 4)) FAIL("out of memory"); }
+                uint32_t x[3] = {(3 + n) << 16 | FI_CompositeConstruct, arr, cc};
+                if (!put_n(&o, x, 3)) FAIL("out of memory");
+                for (uint32_t e = 0; e < n; e++) if (!put(&o, nb + e)) FAIL("out of memory");
+                uint32_t s[3] = {3u << 16 | FI_Store, nv[id].p, cc}; if (!put_n(&o, s, 3)) FAIL("out of memory");
+                nb = cc + 1;
+            }
+            fill = 3; at = o.n;
+        }
+        uint32_t tgt = len >= 2 && in[1] < bound && nv[in[1]].p ? in[1] : 0, n = tgt ? fi_elems(t, bound, tgt, t_v4f) : 0;
+        if (op == FI_EntryPoint && len >= 4) {
+            size_t k = fi_iface(w, i, len);
+            if (!put_n(&o, in, k - i)) FAIL("out of memory");
+            for (; k < i + len; k++) {
+                uint32_t x = w[k];
+                if (x < bound && nv[x].p) {
+                    uint32_t m = fi_elems(t, bound, x, t_v4f);
+                    for (uint32_t e = 0; e < m; e++) if (!put(&o, nv[x].el + e)) FAIL("out of memory");
+                    if (v14 && !put(&o, nv[x].p)) FAIL("out of memory");
+                } else if (!put(&o, x)) FAIL("out of memory");
+            }
+            o.w[at] = (uint32_t)(o.n - at) << 16 | op;
+        } else if ((op == FI_Name || op == FI_MemberName) && tgt) {
+        } else if ((op == FI_Decorate || op == FI_DecorateId || op == FI_DecorateString) && tgt) {
+            for (uint32_t e = 0; e < n; e++) {
+                size_t d = o.n;
+                if (!put_n(&o, in, len)) FAIL("out of memory");
+                o.w[d + 1] = nv[tgt].el + e;
+                if (op == FI_Decorate && len >= 4 && in[2] == FI_DecLocation) o.w[d + 3] = in[3] + e;
+            }
+        } else if (op == FI_Variable && len >= 4 && i < first_fn && in[2] < bound && nv[in[2]].p) {
+            // (made right before the first function, above: the Input pointer to vec4 may be declared after the array)
+        } else if ((op == FI_AccessChain || op == FI_InBoundsAccessChain) && len >= 5 && in[3] < bound && nv[in[3]].p) {
+            if (!put_n(&o, in, len)) FAIL("out of memory");
+            o.w[at + 1] = nv[t[in[1]].b].priv; o.w[at + 3] = nv[in[3]].p;
+        } else if (op == FI_Load && len >= 4 && in[3] < bound && nv[in[3]].p) {
+            if (!put_n(&o, in, len)) FAIL("out of memory");
+            o.w[at + 3] = nv[in[3]].p;
+        } else {
+            if (!put_n(&o, in, len)) FAIL("out of memory");
+            if (op == FI_TypePointer && len >= 4 && i < first_fn && in[2] == FI_Input && in[3] < bound && nv[in[3]].mkpriv) {
+                uint32_t x[4] = {4u << 16 | FI_TypePointer, nv[in[3]].priv, FI_Private, in[3]}; if (!put_n(&o, x, 4)) FAIL("out of memory"); nv[in[3]].mkpriv = 0;
+            }
+            if (op == FI_Function && len >= 5 && in[2] == entry && !fill) fill = 1;
+            else if (op == FI_Label && fill == 1) fill = 2;
+        }
+        i += len;
+    }
+    if (fill != 3) FAIL("the entry point's function has no body");
+    for (uint32_t id = 1; id < bound; id++) if (nv[id].mkpriv) FAIL("type %u has no Input pointer to place a Private pointer after", id);
+    o.w[3] = nb;
+    free(t); free(nv);
+    *out_nw = o.n; return o.w;
+fail:
+    free(t); free(nv); free(o.w);
+    return NULL;
+#undef FAIL
 }
 uint32_t vka_spv_fs_in_arrays(const uint32_t *w, size_t nw) {
     size_t first_fn; char err[64]; fi_id *t = fi_ids(w, nw, &first_fn, err, sizeof err);
