@@ -77,6 +77,7 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
 | `build` → `game` | 60 fps frame step and render scale (ksys::VFR) | frame rate | blocked: frame-step stubs have no function-matched form yet | judgement | 1 | [The Legend of Zelda: Breath of the Wild](../../dm/games/01007EF00011E000/README.md) | the game's own frame code; the frame-step state page is general |
 | `build` → `game` | 60 fps frame step: the KIDS frame task and frame-rate block | frame rate | blocked: frame-step stubs have no function-matched form yet | judgement | 1 | [Hyrule Warriors: Age of Calamity](../../dm/games/01002B00111A2000/README.md) | the game's own frame code; only the host's frame-step state page is shared. Fire Emblem: Three Houses and Taiko Risshiden V DX run on KTGL too, with other frame code |
 | `build` → `game` | frame step floor 2 → 1 vsync, and its frame step | frame rate | blocked: frame-step stubs have no function-matched form yet | judgement | 1 | [Paper Mario: The Thousand-Year Door](../../dm/games/0100ECD018EBE000/README.md) | the game's own clock floor and step |
+| `build` → `game` | GPU frame-timer begin: guard 3-slot free pool underflow when host stalls delay fence recycling | race | blocked: only v0 and v131072 exist and host stall/sync reduction remains open | checked: v0 (e860cbed57b09346c2cb2130c483bb13) and v131072 (8275fbe1ec5191c279f3a943ad8524f4) main disassembly and Android NSO rewrite, 2026-12-04 | 1 | [Metroid Prime 4: Beyond](../../dm/games/010019A01E2F2000/README.md) | the timer manager pops free_pool[--count] without checking count > 0 when an early non-blocking nvnSyncWait(0) poll misses fence completion during host stalls; a function fingerprint (MATCH_CUTS) could carry the guard across future updates |
 | `build` → `game` | Grezzo's frame controller least and most extra vsyncs behind a fixed global (Link's Awakening) | frame rate | blocked: one build on hand | checked: main 909e904af78ac1b8 (1.1.0), where the row was found; another project describes the same bytes for 1.0.1 | 1 | [The Legend of Zelda: Link's Awakening](../../dm/games/01006BB00C6F0000/README.md) | the game's own frame controller: its clamp to the two bytes and the game manager's pointer are plain code a function fingerprint could find |
 | `build` → `game` | Grezzo's frame governor enable and last-frame-slow bytes at a fixed address (Echoes of Wisdom) | frame rate | blocked: one build on hand | checked: main 9f221e1afa65ba54 (1.1.0), where the row was found | 1 | [The Legend of Zelda: Echoes of Wisdom](../../dm/games/01008CF01BAAC000/README.md) | the game's own frame governor, rewritten since Link's Awakening (no least and most bytes): the game manager is a static object the frame task's code names, which a function fingerprint could find |
 | `build` → unreviewed | 60 fps: bypass UEngine::bUseFixedFrameRate (bit 6 of [GEngine+0x9c4]) in engine tick and battle step | frame rate | unreviewed | checked: v0 main (764daf48e0d3500e369c1baffa5159d6): all 11 bit-6 checks on [GEngine+0x9c4] verified on Android (60 fps at 1.00x battle clock speed) | 1 | [DRAGON BALL: Sparking! ZERO](../../dm/games/010035F022078000/README.md) | DefaultEngine.ini enables bUseFixedFrameRate=True with FixedFrameRate=30.0; bypassing all 11 bit-6 checks routes both UpdateTimeAndHandleMaxTickRate and the 60 Hz battle step onto the native 60 fps path |
@@ -105,6 +106,7 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
 | [Mario + Rabbids® Sparks of Hope](#mario--rabbids-sparks-of-hope) | 7 | 0 | 0 | 0 | 0 | `build` → `game` ×2 |
 | [Mario Kart 8 Deluxe](#mario-kart-8-deluxe) | 318 | 230 | 0 | 0 | 0 | `build` → `game` |
 | [Metroid Dread](#metroid-dread) | 0 | 0 | 1 | 0 | 0 | `build` → unreviewed |
+| [Metroid Prime 4: Beyond](#metroid-prime-4-beyond) | 2 | 0 | 0 | 0 | 0 | `build` → `game` |
 | [Monster Hunter Rise](#monster-hunter-rise) | 0 | 0 | 0 | 0 | 1 | `build` → `engine` |
 | [Need For Speed™ Hot Pursuit Remastered](#need-for-speed-hot-pursuit-remastered) | 1 | 0 | 0 | 0 | 5 | `build` → `game`, `build` → `engine` |
 | [NieR:Automata The End of YoRHa Edition (010056B015FE8000)](#nierautomata-the-end-of-yorha-edition-010056b015fe8000) | 8 | 0 | 0 | 0 | 3 | `build` → `game` ×2 |
@@ -1014,6 +1016,17 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
 
 - **2.1.0 `main`** `646761f6…` ([patches.tsv:15](../../dm/games/010093801237C000/patches.tsv#L15))
   - frame step `+0x119a320`: cutscene frame time: the audio clock only below a 60 fps target (state page target fps; 0 and 30 = the original predicate)
+
+### Metroid Prime 4: Beyond
+
+[Metroid Prime 4: Beyond](../../dm/games/010019A01E2F2000/README.md), `010019A01E2F2000`, [patches.py](../../dm/games/010019A01E2F2000/patches.py).
+
+- **`build` → `game`**, race, blocked: only v0 and v131072 exist and host stall/sync reduction remains open, checked: v0 (e860cbed57b09346c2cb2130c483bb13) and v131072 (8275fbe1ec5191c279f3a943ad8524f4) main disassembly and Android NSO rewrite, 2026-12-04: GPU frame-timer begin: guard 3-slot free pool underflow when host stalls delay fence recycling. The timer manager pops free_pool[--count] without checking count > 0 when an early non-blocking nvnSyncWait(0) poll misses fence completion during host stalls; a function fingerprint (MATCH_CUTS) could carry the guard across future updates
+
+- **1.0.0 `main`** `e860cbed…` ([patches.py:22](../../dm/games/010019A01E2F2000/patches.py#L22))
+  - cut `+0x112018`: GPU frame-timer begin: return early if free_pool_count <= 0 before popping free_pool[count-1]
+- **1.1.0 `main`** `8275fbe1…` ([patches.py:29](../../dm/games/010019A01E2F2000/patches.py#L29))
+  - cut `+0x1159f8`: GPU frame-timer begin: return early if free_pool_count <= 0 before popping free_pool[count-1]
 
 ### Monster Hunter Rise
 
