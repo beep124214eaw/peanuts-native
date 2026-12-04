@@ -1688,7 +1688,8 @@ int vka_pso_waiting(void) { int d = atomic_load_explicit(&g_as_depth, memory_ord
 // before 2026-11-11. DM_VK_PSO_FAIR_MS (restart, 2000; 0 never): how long the oldest job waits before it takes turns with the cheapest. Under g_as_mu: g_as_credit (ns)
 // PEANUTS: the draws not skipped (vka_gfx_pipeline_now): their pipelines by reason (vka_psosync.h: a small target, memory written), the frame time they took, and
 // of them those the pipeline cache held after all and those a background thread was already making (waited for)
-static _Atomic uint64_t g_sp_n[2], g_sp_ns, g_sp_cached, g_sp_waited;
+static _Atomic uint64_t g_sp_n[3], g_sp_ns, g_sp_cached, g_sp_waited;   // [2] a target written (VKPS_STALE)
+static _Atomic uint64_t g_st_over, g_st_costly;   // VKPS_STALE draws skipped after all: the frame budget spent, a costly compile (stale_ok)
 static int g_as_order = -1; static uint64_t g_as_fair_ns; static int64_t g_as_credit; static uint64_t g_as_cheap_n, g_as_old_n, g_as_lat_cheap_ns, g_as_lat_old_ns;
 // A job's predicted cost: the SPIR-V bytes of its stages (a library part's compile on Turnip grew with them: ~25-170 ms under 70 KB, 1.6-3.8 s for the market's
 // shaders of 88-130 KB), a shader in the .heavy list (it took DM_VK_PREWARM_HEAVY_MS or more before) counted as 64 MiB more, so after every unknown one
@@ -1822,12 +1823,15 @@ void vka_pso_async_line(char *out, size_t n) {
     pthread_mutex_unlock(&g_as_mu);
     // PEANUTS: "not skipped ..." (the pipelines of the draws that are not skipped: made on the frame path), after the skipped count so a cut line still has it
     snprintf(out, n, "asynchronous: %llu queued, %llu made (%.0f ms in all, longest wait from the miss %.0f ms), deepest queue %d, draws skipped waiting %llu, "
-             "not skipped %llu pipelines of small targets + %llu writing memory (%.0f ms of frame time, %llu were in the cache, %llu waited for a background thread); "   // PEANUTS
+             "not skipped %llu pipelines of small targets + %llu writing memory + %llu writing a target (%llu draws over budget, %llu costly) "
+             "(%.0f ms of frame time, %llu were in the cache, %llu waited for a background thread); "   // PEANUTS
              "background compiles %d at once (%s), their gate held the frame's %.0f ms and the speculative ones %.0f ms; "
              "taken %s: %llu cheapest (mean wait %.0f ms), %llu oldest (mean wait %.0f ms)",
              (unsigned long long)atomic_load(&g_as_queued), (unsigned long long)atomic_load(&g_as_made), atomic_load(&g_as_ns) / 1e6, atomic_load(&g_as_lat_max_ns) / 1e6,
              atomic_load(&g_as_depth_max), (unsigned long long)atomic_load(&g_as_skips),
-             (unsigned long long)atomic_load(&g_sp_n[0]), (unsigned long long)atomic_load(&g_sp_n[1]), atomic_load(&g_sp_ns) / 1e6,   // PEANUTS
+             (unsigned long long)atomic_load(&g_sp_n[0]), (unsigned long long)atomic_load(&g_sp_n[1]),
+             (unsigned long long)atomic_load(&g_sp_n[2]), (unsigned long long)atomic_load(&g_st_over), (unsigned long long)atomic_load(&g_st_costly),
+             atomic_load(&g_sp_ns) / 1e6,   // PEANUTS
              (unsigned long long)atomic_load(&g_sp_cached), (unsigned long long)atomic_load(&g_sp_waited), atomic_load(&g_gate_slots), pso_overlap() ? "ungated: DM_VK_PREWARM_OVERLAP=1" : "by memory, DM_VK_PSO_SLOTS",
              atomic_load(&g_gate_frame_wait_ns) / 1e6, atomic_load(&g_gate_spec_wait_ns) / 1e6,
              g_as_order ? "least cost first, the oldest in turn (DM_VK_PSO_ORDER)" : "in arrival order (DM_VK_PSO_ORDER=0)",
@@ -2386,10 +2390,28 @@ VkPipeline vka_gfx_pipeline(vka_shader *const sh[VKA_NSTAGE], const vka_layout *
 // left Super Mario Odyssey black for a whole first run. The queued job is taken back from the asynchronous threads and built here as with DM_VK_PSO_ASYNC=0 (the
 // cache-only try, then linked from parts); when a thread has it already, the frame waits for that build, the thread raised to the frame's priority meanwhile (as
 // busy_wait does for a prewarm thread). The replay thread's only, as vka_gfx_pipeline. why: the VKPS_ reason; count, w, h: for the log (the first of each reason)
+// VKPS_STALE: a draw that writes a colour attachment or depth (vka_draw.c draw_body). Skipped, it leaves the target's last pixels inside its outline wherever
+// nothing else of the frame covers them until its pipeline is there (opaque passes that load their colour targets without a clear). A stutter for a frozen picture,
+// within a budget: the replay thread banks half of the wall time that passes, at most ST_BANK_NS, and spends what these builds take (a wait for the one background
+// compile Turnip runs at once included), so a burst of misses holds a frame for at most ~100 ms and one compile, then takes at most half the frames' time while it
+// lasts; past it the draws are skipped as before (g_st_over) until the bank fills again. A pipeline of predicted cost over ST_COST_MAX (a .heavy shader, or stages
+// of more than ~72 KB each: 1.6-3.8 s compiles on Turnip, as_cost) is never held (g_st_costly). Returns 0 = skipped after all
+#define ST_BANK_NS 100000000ll
+enum { ST_COST_MAX = 144 << 10 };
+static int64_t g_st_bank = ST_BANK_NS; static uint64_t g_st_last;
+static int stale_ok(vka_shader *const sh[VKA_NSTAGE], uint64_t t) {
+    if (g_st_last) { g_st_bank += (int64_t)(t - g_st_last) / 2; if (g_st_bank > ST_BANK_NS) g_st_bank = ST_BANK_NS; }
+    g_st_last = t;
+    if (g_st_bank <= 0) { atomic_fetch_add_explicit(&g_st_over, 1, memory_order_relaxed); return 0; }
+    if (as_cost(sh) > ST_COST_MAX) { atomic_fetch_add_explicit(&g_st_costly, 1, memory_order_relaxed); return 0; }
+    return 1;
+}
 VkPipeline vka_gfx_pipeline_now(vka_shader *const sh[VKA_NSTAGE], int why, long long count, uint32_t w, uint32_t h) {
     gval *g = last_g;
     if (!g) return VK_NULL_HANDLE;
-    if (!__atomic_load_n(&g->busy, __ATOMIC_ACQUIRE)) return __atomic_load_n(&g->p, __ATOMIC_ACQUIRE);   // made since, or the driver refused it
+    if (!__atomic_load_n(&g->busy, __ATOMIC_ACQUIRE)) { g_last_pending = 0; return __atomic_load_n(&g->p, __ATOMIC_ACQUIRE); }   // made since, or the driver refused it; no longer waited for
+    if (why == VKPS_STALE && !stale_ok(sh, now_ns())) return VK_NULL_HANDLE;   // skipped after all, still pending (g_last_pending stays)
+    g_last_pending = 0;   // made or refused below, not waited for
     atomic_fetch_sub_explicit(&g_as_skips, 1, memory_order_relaxed);   // (gval_use counted this draw as skipped)
     pthread_mutex_lock(&g_mu); uint64_t hit0 = g_probe_hit; pthread_mutex_unlock(&g_mu);
     uint64_t t0 = now_ns(); int waited = 0;
@@ -2410,7 +2432,8 @@ VkPipeline vka_gfx_pipeline_now(vka_shader *const sh[VKA_NSTAGE], int why, long 
     }
     uint64_t dns = now_ns() - t0;
     pthread_mutex_lock(&g_mu); int cached = g_probe_hit != hit0; pthread_mutex_unlock(&g_mu);
-    int ri = why == VKPS_SMALL ? 0 : 1;
+    int ri = why == VKPS_SMALL ? 0 : why == VKPS_STALE ? 2 : 1;
+    if (why == VKPS_STALE) g_st_bank -= (int64_t)dns;   // its frame time spent from the bank (stale_ok)
     uint64_t nth = atomic_fetch_add(&g_sp_n[ri], 1); atomic_fetch_add(&g_sp_ns, dns);
     if (cached) atomic_fetch_add(&g_sp_cached, 1);
     if (waited) atomic_fetch_add(&g_sp_waited, 1);
