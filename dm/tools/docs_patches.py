@@ -291,6 +291,10 @@ PATCH_LEDGER = [   # (title ID, the BINDING entry's 'what', entry {'class', 'why
     ('0100429011144000', 'Unity BucketAllocator ALLOC_BUCKET: 255 blocks of 4 MB → 63', _UNITY_BUCKET),
     ('0100152000022000', 'extra cups: cup table, track maps, names, pictures, pass check, cup select page 2, track records',
      {'class': 'enhance', 'why': "a mod's content (extra cups and tracks), not a repair, although its purpose says runtime; it is to move to a mod library (P5)"}),
+    ('010019A01E2F2000', 'GPU frame-timer begin: guard 3-slot free pool underflow when host stalls delay fence recycling',
+     {'class': 'repair', 'why': "the game's GPU timer manager pops one of its 3 free slots without checking that one is left; when replay stalls keep the slots' fences from signalling "
+      "by the frame start's non-blocking nvnSyncWait(0) poll, the pop underflows and the Graphics Thread faults (3 of 4 sessions on 2026-12-03); the console's GPU recycles them in time",
+      'retire': "host and replay: fences that signal as soon as the Switch's would (fewer replay stalls before the frame start's poll), checked on this game; until then, a function fingerprint (MATCH_CUTS) so the guard carries across updates"}),
     ('010029B0118E8000', 'frame limiter spin: its branch back cut', {'class': 'enhance', 'why': "the engine's 30 fps spin cut so the host's pacing and its 60 fps frame time hold"}),
     ('01002B00111A2000', '60 fps frame step: the KIDS frame task and frame-rate block', {'class': 'enhance', 'why': '60 fps: the console runs it at 30'}),
     ('0100317013770000', 'Snowdrop three-pool allocator: 12 GB of ranges → 3 GB', _SNOWDROP),
