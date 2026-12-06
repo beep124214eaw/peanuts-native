@@ -20,7 +20,7 @@ Known stability and memory blockers remain open (see [Open](#open)):
   - `2026-12-03` 21.6 min (77,700 frames): 60.2 median fps (min 50.9), GPU p50 2.9 ms, peak Vk 3,344 MiB / 4.0 GB RSS; ended with guest `SIGSEGV` at `main+0x115a2c` immediately after 6x `1408x256x1008` sparse 3D creates.
   - `2026-12-03` 78.3 min (278,197 frames): 60.2 median fps, GPU p50 2.1 ms, peak Vk 5,939 MiB (4,919 MiB images, 6x `1664x448x1344` sparse 3D zone) / 6.5 GB RSS; no guest crash, backgrounded cleanly, then LMK-killed (`SIGKILL`) 76 s later due to 6.5 GB RSS.
   - `2026-12-03` 7.0 min (23,891 frames): 60.2 median fps until a second overlapping set of 6x `1664x448x1344` sparse 3D volumes pushed Vk memory to 7,093 MiB (6,485 MiB images, 6.5 GB RSS + 2.3 GB swap), causing a 5.73 s input-dispatch ANR and guest `SIGSEGV` at `main+0x115a2c`.
-- **Qualcomm system driver**: not tested through gameplay.
+- **Qualcomm system driver** 512.842.53 (build 1c927b3c50), the same phone and update, 2026-12-06, a build of the fixes this profile depends on (`3d08d141`): about 1 min (3,000 frames, frame time p50 16.6 ms), no crash, but heavy artifacts (ghosting): the driver failed to make 14 graphics pipelines (`-13`, `VK_ERROR_UNKNOWN`), and their draws were skipped (10 % of the draws in a 300-frame window). Tomodachi Life on the same build and driver made all its pipelines.
 - **Base `1.0.0` (`v0`)**: offline-rewritten cleanly; not yet booted on Android.
 
 ## Builds
@@ -81,4 +81,5 @@ From `scripts/build_ipa_from_nsp.py --survey-only` on 1.1.0 (`v131072`):
 - **Missing `dual_want.tsv`**: All four playable sessions logged `[RED] vk: a SRC1 blend factor with no dual-source module (MOD_DUAL; the profile's dual_want.tsv)` despite `dualSrcBlend=1`. Needs `DM_NVN_DUAL_WANT` capture.
 - **Omitted `shader_map.tsv` (33.28 MB / 259,989 rows)**: Awaiting maintainer decision (pre-PR issue) on `shader_seen.tsv` vs. full map / Build Kits delivery; full vs. targeted split timing comparison is also pending `shader_map.tsv` placement.
 - **Prewarm seed**: No `vk_prewarm.bin` is committed; pipeline `.keys` captures from fresh-cache runs will be attached to the PR for maintainer seed generation.
-- **Coverage gaps**: Qualcomm's system driver, base `1.0.0` (`v0`), later-game areas/bosses, `bf_want.tsv`, and `pso_manifest.tsv` have not yet been validated; no dual-screen companion exists for this title.
+- **Pipelines Qualcomm's driver does not make**: 14 graphics pipelines fail with `VK_ERROR_UNKNOWN` on driver 512.842.53 (Tested on), so their draws are skipped and the picture ghosts. 10 of the 14 use no shader that the input-array rewrite changes; why the driver's compiler refuses them is not known yet.
+- **Coverage gaps**: base `1.0.0` (`v0`), later-game areas/bosses, `bf_want.tsv`, and `pso_manifest.tsv` have not yet been validated; no dual-screen companion exists for this title.
