@@ -1019,13 +1019,13 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
 
 ### Metroid Prime 4: Beyond
 
-[Metroid Prime 4: Beyond](../../dm/games/010019A01E2F2000/README.md), `010019A01E2F2000`, [patches.py](../../dm/games/010019A01E2F2000/patches.py).
+[Metroid Prime 4: Beyond](../../dm/games/010019A01E2F2000/README.md), `010019A01E2F2000`, [patches.tsv](../../dm/games/010019A01E2F2000/patches.tsv).
 
 - **`build` → `game`**, race, blocked: only v0 and v131072 exist and host stall/sync reduction remains open, checked: v0 (e860cbed57b09346c2cb2130c483bb13) and v131072 (8275fbe1ec5191c279f3a943ad8524f4) main disassembly and Android NSO rewrite, 2026-12-04: GPU frame-timer begin: guard 3-slot free pool underflow when host stalls delay fence recycling. The timer manager pops free_pool[--count] without checking count > 0 when an early non-blocking nvnSyncWait(0) poll misses fence completion during host stalls; a function fingerprint (MATCH_CUTS) could carry the guard across future updates
 
-- **1.0.0 `main`** `e860cbed…` ([patches.py:22](../../dm/games/010019A01E2F2000/patches.py#L22))
+- **1.0.0 `main`** `e860cbed…` ([patches.tsv:13](../../dm/games/010019A01E2F2000/patches.tsv#L13))
   - cut `+0x112018`: GPU frame-timer begin: return early if free_pool_count <= 0 before popping free_pool[count-1]
-- **1.1.0 `main`** `8275fbe1…` ([patches.py:29](../../dm/games/010019A01E2F2000/patches.py#L29))
+- **1.1.0 `main`** `8275fbe1…` ([patches.tsv:15](../../dm/games/010019A01E2F2000/patches.tsv#L15))
   - cut `+0x1159f8`: GPU frame-timer begin: return early if free_pool_count <= 0 before popping free_pool[count-1]
 
 ### Monster Hunter Rise
