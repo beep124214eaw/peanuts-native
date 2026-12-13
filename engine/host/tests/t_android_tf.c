@@ -3,6 +3,7 @@
 // spirv-val is on the PATH, by validation. DM_VK_SPV_DIR=<folder of .spv vertex modules> also rewrites each of those to capture its lowest vec4 output and validates it
 #include "../../gfx/vk_android/vka_tf.h"
 #include "../../gfx/vk_android/vka_selftest_spv.h"
+#include "../../gfx/vk_android/vka_tf_args_spv.h"
 #include <dirent.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -194,10 +195,26 @@ static void t_dir(const char *dir, int val) {
     printf("DM_VK_SPV_DIR: %d modules rewritten, %d refused\n", made, refused);
     CHECK(made > 0, "no module of the folder was rewritten");
 }
+// A geometry capture's draw arguments (vka_tf.c args_ready): one compute entry point, reaching the control buffer through its device address, one division of a count
+// by a stride; spirv-val when it is on the PATH. What it writes needs a device (the control buffer's words), so the words are checked, not run
+static void t_args(int val) {
+    size_t n = sizeof SPV_TF_ARGS / 4;
+    CHECK(n > 5 && SPV_TF_ARGS[0] == 0x07230203u, "the arguments pass is not SPIR-V");
+    int compute = 0, bda = 0;
+    for (size_t i = 5; i < n && (SPV_TF_ARGS[i] >> 16); i += SPV_TF_ARGS[i] >> 16) {
+        uint32_t op = SPV_TF_ARGS[i] & 0xffff;
+        if (op == 15 && SPV_TF_ARGS[i + 1] == 5) compute++;         // OpEntryPoint GLCompute
+        if (op == 17 && SPV_TF_ARGS[i + 1] == 5347) bda++;          // OpCapability PhysicalStorageBufferAddresses
+    }
+    CHECK(compute == 1 && count_op(SPV_TF_ARGS, n, 15) == 1, "the arguments pass has %d compute entry points of %d", compute, count_op(SPV_TF_ARGS, n, 15));
+    CHECK(bda == 1, "the arguments pass does not reach the control buffer through its device address");
+    CHECK(count_op(SPV_TF_ARGS, n, 134) == 1, "the arguments pass has %d OpUDiv (one: a count by its stride)", count_op(SPV_TF_ARGS, n, 134));
+    if (val) CHECK(validate(SPV_TF_ARGS, n, "arguments pass"), "spirv-val refused the arguments pass");
+}
 int main(void) {
     int val = have_val();
     if (!val) printf("spirv-val not on the PATH: structure checks only\n");
-    t_layout(); t_rewrite(val); t_gs(val);
+    t_layout(); t_rewrite(val); t_gs(val); t_args(val);
     const char *dir = getenv("DM_VK_SPV_DIR"); if (dir && *dir) t_dir(dir, val);
     if (g_fail) { printf("t_android_tf: %d FAILED\n", g_fail); return 1; }
     printf("t_android_tf: ok\n");

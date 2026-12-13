@@ -15,6 +15,7 @@
 // Whatever cannot be captured (no extension, DM_VK_XFB=0, a layout or module the rewrite does not take, another kind of draw) logs its reason once and the draw is made
 // as before this file: skipped under rasterizer discard, else drawn without capture
 #include "vka_tf.h"
+#include "vka_tf_args_spv.h"   // a geometry capture's draw arguments, counted on the GPU at End / Pause
 #include "../../peanuts/peanuts_swtf.h"   // Smoother next start: pn_swtf_holds, a variant made ahead checked at its first use (learned_holds)
 #include <stdio.h>
 #include <stdlib.h>
@@ -190,6 +191,7 @@ static struct { uint64_t ctl, off[4]; uint32_t verts; } g_saved[16]; static unsi
 // Direct placed-RAM capture + GPU counter buffer resume for variable-output geometry shader transform feedback across draws
 static VkBuffer g_cnt_buf; static VkDeviceMemory g_cnt_mem;
 static int g_dir_resumed, g_dir_dirty; static uint32_t g_dir_mask;
+static uint32_t g_dir_stride[4];   // the strides of the last geometry capture since Begin, by buffer (0: not captured): its draw arguments' divisors
 static int cnt_init(void) {
     if (g_cnt_buf) return 1;
     VkBufferCreateInfo bi = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = 64,
@@ -206,7 +208,7 @@ static int cnt_init(void) {
     g_cnt_buf = buf; g_cnt_mem = mem;
     return 1;
 }
-static struct { int on, ch, direct, resume; uint32_t verts, mask, ncb; VkBuffer gbuf[4]; VkDeviceSize off[4], len[4], end; uint64_t dst[4], key; } A;   // the capture of the draw being made
+static struct { int on, ch, direct, resume; uint32_t verts, mask, ncb, stride[4]; VkBuffer gbuf[4]; VkDeviceSize off[4], len[4], end; uint64_t dst[4], key; } A;   // the capture of the draw being made
 static uint64_t g_ncap, g_ncopied;
 
 vka_shader *vka_tf_capture(vka_shader *const sh[VKA_NSTAGE], const vka_dstate *d, const p_draw *dw, const p_draw_idx *di) {
@@ -235,6 +237,7 @@ vka_shader *vka_tf_capture(vka_shader *const sh[VKA_NSTAGE], const vka_dstate *d
         if (!mask) return NULL;
         if (g_dir_resumed) vka_rp_end();   // order previous draw's counter-buffer write before this draw's counter-buffer read (vka_tf_flush)
         A.direct = 1; A.resume = g_dir_resumed; A.mask = mask; A.ncb = ncb;
+        for (int b = 0; b < 4; b++) A.stride[b] = (mask >> b & 1) ? L->stride[b] : 0;
         memcpy(A.gbuf, gb, sizeof gb); memcpy(A.off, go, sizeof go); memcpy(A.len, gl, sizeof gl); memcpy(A.dst, gdst, sizeof gdst);
         A.verts = 0; A.key = sh[2]->key; A.on = 1;
         return v;
@@ -298,7 +301,7 @@ void vka_tf_end(VkCommandBuffer cb) {
     end_arg g = {cb, g_cnt_buf, A.mask, A.ncb, A.direct};
     if (!vka_enc_call(end_run, &g, sizeof g)) end_run(&g);
     if (A.direct) {
-        for (int b = 0; b < 4; b++) if (A.mask >> b & 1) vka_tex_gw_opaque(A.dst[b], A.len[b]);
+        for (int b = 0; b < 4; b++) if (A.mask >> b & 1) { vka_tex_gw_opaque(A.dst[b], A.len[b]); g_dir_stride[b] = A.stride[b]; }
         g_dir_resumed = 1; g_dir_dirty = 1; g_dir_mask |= A.mask; g_seq = 1; A.on = 0;
         if (++g_ncap <= 4 || g_ncap % 16384 == 0)
             VLOG("transform feedback: capture %llu: geometry shader %016llx direct into placed guest RAM (mask %#x)", (unsigned long long)g_ncap, (unsigned long long)A.key, A.mask);
@@ -345,8 +348,29 @@ void vka_tf_flush(VkCommandBuffer cb) {
     g_npend = 0;
     for (int i = 0; i < g_nch; i++) g_ch[i].used = 0;
 }
+// A geometry capture's draw arguments (vka_tf_args_spv.h): how many vertices a geometry shader emitted is known only to the GPU (its byte counters), so one compute
+// invocation divides the counts the control buffer holds by the capture's strides and writes the arguments after them, through the control buffer's device address
+static struct { int st; VkPipelineLayout lay; VkPipeline pipe; } TA;   // st: 0 not tried, 1 ready, -1 not available
+static int args_ready(void) {
+    if (TA.st) return TA.st > 0;
+    TA.st = -1;
+    if (!V.bda) return 0;
+    VkPushConstantRange pc = {VK_SHADER_STAGE_COMPUTE_BIT, 0, 32};
+    VkPipelineLayoutCreateInfo li = {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .pushConstantRangeCount = 1, .pPushConstantRanges = &pc};
+    VkShaderModuleCreateInfo mi = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = sizeof SPV_TF_ARGS, .pCode = SPV_TF_ARGS};
+    VkShaderModule m = VK_NULL_HANDLE;
+    if (vk.vkCreatePipelineLayout(V.dev, &li, NULL, &TA.lay)) { TA.lay = VK_NULL_HANDLE; return 0; }
+    if (vk.vkCreateShaderModule(V.dev, &mi, NULL, &m)) { vk.vkDestroyPipelineLayout(V.dev, TA.lay, NULL); TA.lay = VK_NULL_HANDLE; return 0; }
+    VkComputePipelineCreateInfo ci = {VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+                                      .stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = m, .pName = "main"}, .layout = TA.lay};
+    VkResult r = vk.vkCreateComputePipelines(V.dev, VK_NULL_HANDLE, 1, &ci, NULL, &TA.pipe);
+    vk.vkDestroyShaderModule(V.dev, m, NULL);
+    if (r) { TA.pipe = VK_NULL_HANDLE; vk.vkDestroyPipelineLayout(V.dev, TA.lay, NULL); TA.lay = VK_NULL_HANDLE; return 0; }
+    VLOG("transform feedback: a geometry capture's draw arguments are counted on the GPU at End / Pause (a compute pass through the control buffer's device address)");
+    return TA.st = 1;
+}
 void vka_tf_state(const p_tf_state *s, VkCommandBuffer cb) {
-    if (s->what == 0) { memset(g_off, 0, sizeof g_off); g_verts = 0; g_seq = 0; g_dir_resumed = 0; g_dir_dirty = 0; g_dir_mask = 0; return; }   // Begin: each buffer written from its start
+    if (s->what == 0) { memset(g_off, 0, sizeof g_off); g_verts = 0; g_seq = 0; g_dir_resumed = 0; g_dir_dirty = 0; g_dir_mask = 0; memset(g_dir_stride, 0, sizeof g_dir_stride); return; }   // Begin: each buffer written from its start
     if (s->what == 3) {   // Resume: on from where the End / Pause into this control buffer left
         for (unsigned i = 0; i < 16; i++) if (g_saved[i].ctl == s->ctl && s->ctl) { memcpy(g_off, g_saved[i].off, sizeof g_off); g_verts = g_saved[i].verts; break; }
         return;
@@ -363,9 +387,28 @@ void vka_tf_state(const p_tf_state *s, VkCommandBuffer cb) {
     g_tf_defer_bar = 0;
     // The control buffer as nvn_feedback.h has it: four byte offsets, then the arguments of the draw DrawTransformFeedback makes (vertices, 1 instance, first 0, base 0)
     VkBuffer b; VkDeviceSize o; vka_span sp;
-    if (was_dir) {
-        if (s->ctl && g_cnt_buf && vka_gpu_addr_run(s->ctl, 16, &b, &o) >= 16) {
+    if (was_dir) {   // the GPU's byte counters as the four offsets, then the draw's arguments from them (args_ready)
+        VkDeviceAddress a = 0;
+        if (s->ctl && g_cnt_buf && vka_gpu_addr_run(s->ctl, 32, &b, &o) >= 32) {
             VkBufferCopy c = {0, o, 16}; vk.vkCmdCopyBuffer(cb, g_cnt_buf, b, 1, &c);
+            if (args_ready() && vka_pool_bda(s->ctl, &a) && !(a & 3)) {
+                // the offsets (and any earlier indirect read of the arguments) before the pass; its arguments before the draw that reads them, or a later copy or pass
+                vka_barrier_stages(cb, VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+                                   VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+                uint32_t pc[8] = {(uint32_t)a, (uint32_t)(a >> 32), 0, 0, g_dir_stride[0], g_dir_stride[1], g_dir_stride[2], g_dir_stride[3]};
+                vk.vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, TA.pipe);
+                vk.vkCmdPushConstants(cb, TA.lay, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc, pc);
+                vk.vkCmdDispatch(cb, 1, 1, 1);
+                vka_dyn_invalidate();   // (another pipeline and its layout's push constants: the game's next dispatch binds its own again)
+                vka_barrier_stages(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
+                                   VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                   VK_ACCESS_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
+            } else if (vka_scratch(16, 16, &sp)) {   // no device address: the arguments of an empty draw, so DrawTransformFeedback draws nothing rather than stale arguments
+                VRED_ONCE("transform feedback: a geometry capture's draw arguments cannot be counted on the GPU (buffer device address %d, control buffer %#llx): "
+                          "a DrawTransformFeedback from it draws nothing", V.bda, (unsigned long long)s->ctl);
+                uint32_t none[4] = {0, 1, 0, 0}; memcpy(sp.ptr, none, 16);
+                VkBufferCopy c2 = {sp.off, o + 16, 16}; vk.vkCmdCopyBuffer(cb, sp.buf, b, 1, &c2);
+            }
             g_tf_bar_owed = 1;
         }
     } else if (s->ctl && vka_gpu_addr_run(s->ctl, 32, &b, &o) >= 32 && vka_scratch(32, 16, &sp)) {
