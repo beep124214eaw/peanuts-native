@@ -49,6 +49,14 @@ int main(void) {
     CHECK(VKPS_SMALL != 0 && VKPS_WRITES != 0 && VKPS_STALE != 0 && VKPS_SMALL != VKPS_WRITES && VKPS_SMALL != VKPS_STALE && VKPS_WRITES != VKPS_STALE, "the reasons are apart and not 0");
     CHECK(strcmp(vkps_name(VKPS_SMALL), vkps_name(VKPS_WRITES)) && strcmp(vkps_name(VKPS_SMALL), vkps_name(VKPS_STALE)) && strcmp(vkps_name(VKPS_WRITES), vkps_name(VKPS_STALE)) &&
           strcmp(vkps_name(0), vkps_name(VKPS_SMALL)) && strcmp(vkps_name(0), vkps_name(VKPS_WRITES)) && strcmp(vkps_name(0), vkps_name(VKPS_STALE)), "the reasons' names differ");
+    // A stencil write (VKPS_STALE): a mask and an operation other than keep (NVN: KEEP 1, ZERO 2 .. DECR_WRAP 8; 0 not set)
+    CHECK(!vkps_stencil_writes(0xff, 1, 1, 1), "a stencil test that only reads (mask 0xff, every operation KEEP) writes nothing");
+    CHECK(!vkps_stencil_writes(0xff, 0, 0, 0), "operations not set keep");
+    CHECK(!vkps_stencil_writes(0, 3, 3, 3), "a zero write mask writes nothing");
+    CHECK(vkps_stencil_writes(0xff, 1, 1, 3), "REPLACE on depth pass writes");
+    CHECK(vkps_stencil_writes(0x01, 4, 1, 1), "INCR on stencil fail writes, any mask bit");
+    CHECK(vkps_stencil_writes(0xff, 1, 8, 1), "DECR_WRAP on depth fail writes");
+    CHECK(!vkps_stencil_writes(0xff, 9, 9, 9), "values past DECR_WRAP keep, as the replay maps them");
     printf(fails ? "t_android_psosync: %d FAILED\n" : "t_android_psosync: ok\n", fails);
     return fails != 0;
 }

@@ -39,5 +39,11 @@ static inline int vkps_why(const vkps_draw *d) {
     if (d->writes) return VKPS_WRITES;
     return 0;
 }
+// A face's stencil write, for VKPS_STALE (vka_draw.c draw_bind): its write mask and an operation other than keep. NVN's stencil operations: KEEP 1, ZERO 2 to DECR_WRAP 8
+// (each written as Vulkan's, less 1); 0, not set, keeps. A draw whose stencil test only reads (the mask left at 0xff, every operation KEEP) writes nothing
+static inline int vkps_sop_writes(unsigned op) { return op >= 2u && op <= 8u; }
+static inline int vkps_stencil_writes(uint32_t wmask, unsigned fail, unsigned zfail, unsigned zpass) {
+    return wmask != 0 && (vkps_sop_writes(fail) || vkps_sop_writes(zfail) || vkps_sop_writes(zpass));
+}
 static inline const char *vkps_name(int why) { return why == VKPS_SMALL ? "a small target" : why == VKPS_WRITES ? "it writes memory" : why == VKPS_STALE ? "it writes a target" : "none"; }
 #endif

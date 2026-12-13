@@ -3297,10 +3297,13 @@ DRAW_STEP int draw_bind(draw_st *c) {
         float rf = R.rsf > 0.f ? R.rsf : 1.f;   // (the target in the game's own pixels: DM_RES_SCALE)
         vkps_draw q = {.writes = d->rast_discard || draw_writes(sh, d), .w = (uint32_t)(R.full_w / rf + 0.5f), .h = (uint32_t)(R.full_h / rf + 0.5f), .layers = R.layers};
         int why = vkps_why(&q);
-        // Or a draw that writes a colour attachment or depth: skipped, it leaves the target's last pixels inside its outline in a pass that loads its targets,
-        // so it is made now while the frame budget lasts (vka_pso.c stale_ok), else skipped as before
-        if (!why && warm) {
-            int wr = R.df != VK_FORMAT_UNDEFINED && d->ds.dt && d->ds.dw;
+        // Or a draw that writes a colour attachment, depth or stencil: skipped, it leaves the target's last pixels inside its outline in a pass that loads its targets
+        // (a skipped stencil write, the last mask for the draws that test it), so it is made now while the frame budget lasts (vka_pso.c stale_ok), else skipped as
+        // before. DM_VK_PSO_STALE (live, default 1 behind a default gate, env_switches.tsv): 0 skips them as before
+        if (!why && warm && VKA_ENV("DM_VK_PSO_STALE", 1)) {
+            int wr = depth_writes_d(d) || (R.sf != VK_FORMAT_UNDEFINED && d->ds.st &&
+                                           (vkps_stencil_writes(d->st_wmask[0], d->ds.fail_f, d->ds.zfail_f, d->ds.zpass_f) ||
+                                            vkps_stencil_writes(d->st_wmask[1], d->ds.fail_b, d->ds.zfail_b, d->ds.zpass_b)));
             for (uint32_t i = 0; i < k->ncolor && !wr; i++) wr = k->att[i].mask != 0;
             if (wr) why = VKPS_STALE;
         }

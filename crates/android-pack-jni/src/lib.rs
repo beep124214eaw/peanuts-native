@@ -26,7 +26,7 @@ pub fn pack_version() -> &'static str {
 /// gate, E the newest of any. A kit's `engine_baseline` above E needs a newer app, below F it counts on old defaults that
 /// are gone. tests/test_pnk_importer.py fails when a default gate moves either and these are not moved with it.
 pub const EPOCH_FLOOR: u32 = 0;
-pub const EPOCH_CURRENT: u32 = 3;
+pub const EPOCH_CURRENT: u32 = 4;
 
 pub(crate) fn app_baseline_window() -> BaselineWindow {
     BaselineWindow {
